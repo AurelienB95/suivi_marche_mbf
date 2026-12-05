@@ -2,6 +2,8 @@ import React, {useEffect, useState} from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Download,
+  FilePlus2,
   FolderSearch,
   LogOut,
   Moon,
@@ -33,6 +35,7 @@ interface ReglagesViewProps {
   onGoogleLogout: () => Promise<void>;
   onLinkSpreadsheetId: (spreadsheetId: string, nameHint?: string) => Promise<void>;
   onOpenPicker: () => void;
+  onCreateTemplateSheet: () => void;
   onTestAndSync: () => Promise<void>;
   onFlushQueue: () => void;
   onDisconnectSheet: () => void;
@@ -53,6 +56,7 @@ export const ReglagesView: React.FC<ReglagesViewProps> = ({
   onGoogleLogout,
   onLinkSpreadsheetId,
   onOpenPicker,
+  onCreateTemplateSheet,
   onTestAndSync,
   onFlushQueue,
   onDisconnectSheet,
@@ -247,7 +251,7 @@ export const ReglagesView: React.FC<ReglagesViewProps> = ({
           </div>
         </form>
 
-        {/* Action buttons: Picker, Sync/Test, Disconnect */}
+        {/* Action buttons: Picker, Create Template, Download XLSX, Sync/Test, Disconnect */}
         <div className="mt-4 flex flex-wrap items-center gap-2.5">
           <button
             type="button"
@@ -258,6 +262,25 @@ export const ReglagesView: React.FC<ReglagesViewProps> = ({
             <FolderSearch className="h-4 w-4" aria-hidden="true" />
             <span>Choisir dans Google Drive</span>
           </button>
+
+          <button
+            type="button"
+            onClick={onCreateTemplateSheet}
+            disabled={isSyncing}
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-emerald-700 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-200 dark:hover:bg-emerald-900/60 whitespace-nowrap"
+          >
+            <FilePlus2 className="h-4 w-4" aria-hidden="true" />
+            <span>Créer un Sheet modèle</span>
+          </button>
+
+          <a
+            href={`${import.meta.env.BASE_URL}Suivi_Marche_Modele.xlsx`}
+            download="Suivi_Marche_Modele.xlsx"
+            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+          >
+            <Download className="h-4 w-4" aria-hidden="true" />
+            <span>Télécharger modèle (.xlsx)</span>
+          </a>
 
           {sheetConfig && (
             <button

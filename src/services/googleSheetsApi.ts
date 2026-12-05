@@ -255,6 +255,125 @@ export async function createMarketTabInSheet(
   return {sheetId};
 }
 
+export async function createTemplateSpreadsheetInDrive(
+  spreadsheetTitle: string,
+  firstMarketTitle: string,
+  accessToken: string,
+): Promise<{spreadsheetId: string; spreadsheetName: string}> {
+  const created = await sheetsFetch<{
+    spreadsheetId: string;
+    properties?: {title?: string};
+    sheets?: Array<{properties?: {sheetId?: number; title?: string}}>;
+  }>('https://sheets.googleapis.com/v4/spreadsheets', accessToken, {
+    method: 'POST',
+    body: JSON.stringify({
+      properties: {
+        title: spreadsheetTitle,
+        locale: 'fr_FR',
+      },
+      sheets: [
+        {
+          properties: {
+            title: firstMarketTitle,
+            gridProperties: {frozenRowCount: 1},
+          },
+        },
+        {
+          properties: {
+            title: JOURNAL_SHEET_NAME,
+            hidden: true,
+            gridProperties: {frozenRowCount: 1},
+          },
+        },
+      ],
+    }),
+  });
+
+  const spreadsheetId = created.spreadsheetId;
+  const spreadsheetName = created.properties?.title || spreadsheetTitle;
+  const marketSheetId = created.sheets?.[0]?.properties?.sheetId;
+  const journalSheetId = created.sheets?.[1]?.properties?.sheetId;
+
+  await initializeMarketHeadersInSheet(
+    spreadsheetId,
+    firstMarketTitle,
+    marketSheetId,
+    accessToken,
+  );
+
+  await sheetsFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+      `${quoteSheetName(JOURNAL_SHEET_NAME)}!A1:E1`,
+    )}?valueInputOption=USER_ENTERED`,
+    accessToken,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        values: [[...JOURNAL_HEADERS]],
+      }),
+    },
+  );
+
+  const formatRequests: unknown[] = [];
+  if (typeof marketSheetId === 'number') {
+    const currencyRanges = [
+      {startColumnIndex: 1, endColumnIndex: 3},
+      {startColumnIndex: 5, endColumnIndex: 9},
+    ];
+    for (const colRange of currencyRanges) {
+      formatRequests.push({
+        repeatCell: {
+          range: {
+            sheetId: marketSheetId,
+            startRowIndex: 1,
+            endRowIndex: 500,
+            ...colRange,
+          },
+          cell: {
+            userEnteredFormat: {
+              numberFormat: {type: 'CURRENCY', pattern: '#,##0.00 "€"'},
+            },
+          },
+          fields: 'userEnteredFormat.numberFormat',
+        },
+      });
+    }
+  }
+  if (typeof journalSheetId === 'number') {
+    formatRequests.push({
+      repeatCell: {
+        range: {
+          sheetId: journalSheetId,
+          startRowIndex: 0,
+          endRowIndex: 1,
+          startColumnIndex: 0,
+          endColumnIndex: 5,
+        },
+        cell: {
+          userEnteredFormat: {
+            backgroundColor: {red: 0.08, green: 0.5, blue: 0.24},
+            textFormat: {bold: true, foregroundColor: {red: 1, green: 1, blue: 1}},
+          },
+        },
+        fields: 'userEnteredFormat(backgroundColor,textFormat)',
+      },
+    });
+  }
+
+  if (formatRequests.length > 0) {
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({requests: formatRequests}),
+      },
+    );
+  }
+
+  return {spreadsheetId, spreadsheetName};
+}
+
 export async function initializeMarketHeadersInSheet(
   spreadsheetId: string,
   marketTitle: string,

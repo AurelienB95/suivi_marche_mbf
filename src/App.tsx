@@ -43,6 +43,7 @@ import {
 } from './services/googleAuth';
 import {
   createMarketTabInSheet,
+  createTemplateSpreadsheetInDrive,
   fetchSpreadsheetData,
   initializeMarketHeadersInSheet,
   openGoogleSheetPicker,
@@ -364,6 +365,41 @@ export default function App() {
         showToast(msg, 'error');
       },
     );
+  };
+
+  const handleCreateTemplateSheet = () => {
+    setConfirmDialog({
+      title: 'Créer le Google Sheet modèle dans votre Drive ?',
+      description:
+        'Un nouveau classeur « Suivi Marché — Caisse 2026 » sera créé dans votre Google Drive avec un onglet « Marché 2026 » (colonnes A:I préformatées) et l’onglet masqué « Journal_Ventes ».',
+      confirmLabel: 'Créer dans Google Drive',
+      action: async () => {
+        setIsSyncing(true);
+        try {
+          let token = accessToken;
+          if (!token) {
+            const res = await googleSignIn();
+            setUser(res.user);
+            setAccessToken(res.accessToken);
+            token = res.accessToken;
+          }
+          const created = await createTemplateSpreadsheetInDrive(
+            'Suivi Marché — Caisse 2026',
+            'Marché 2026',
+            token,
+          );
+          await handleLinkSpreadsheetId(
+            created.spreadsheetId,
+            created.spreadsheetName,
+          );
+          showToast('Modèle créé dans Google Drive et associé.');
+        } catch (err) {
+          handleApiError(err);
+        } finally {
+          setIsSyncing(false);
+        }
+      },
+    });
   };
 
   const executeFlushOfflineQueue = async () => {
@@ -832,6 +868,7 @@ export default function App() {
             onGoogleLogout={handleGoogleLogout}
             onLinkSpreadsheetId={handleLinkSpreadsheetId}
             onOpenPicker={handleOpenPicker}
+            onCreateTemplateSheet={handleCreateTemplateSheet}
             onTestAndSync={async () => {
               if (!sheetConfig) return;
               if (!accessToken) {
