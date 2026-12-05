@@ -197,7 +197,7 @@ async function signInWithNativeGis(): Promise<{
       },
     });
 
-    client.requestAccessToken({prompt: 'consent'});
+    client.requestAccessToken({prompt: ''});
   });
 }
 

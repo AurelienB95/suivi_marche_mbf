@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   BarChart3,
   Calculator,
@@ -122,6 +122,7 @@ export default function App() {
   const [offlineQueue, setOfflineQueue] = useState<OfflineOperation[]>(() =>
     loadOfflineQueue(),
   );
+  const isFlushingRef = useRef(false);
   const [isSyncing, setIsSyncing] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -266,6 +267,75 @@ export default function App() {
     [handleApiError],
   );
 
+  const flushQueueAndSync = useCallback(
+    async (
+      config: SheetConfig,
+      token: string,
+      queueSnapshot: OfflineOperation[],
+    ) => {
+      if (isFlushingRef.current || queueSnapshot.length === 0) return;
+      isFlushingRef.current = true;
+      setIsSyncing(true);
+      setErrorMessage(null);
+      const remaining: OfflineOperation[] = [];
+      let failed = false;
+
+      for (const op of queueSnapshot) {
+        if (failed) {
+          remaining.push(op);
+          continue;
+        }
+        try {
+          if (op.type === 'CREATE_MARKET') {
+            await createMarketTabInSheet(
+              config.spreadsheetId,
+              op.marketTitle,
+              token,
+            );
+          } else if (
+            op.type === 'ADD_PRODUCT' ||
+            op.type === 'EDIT_PRODUCT'
+          ) {
+            await writeProductRowInSheet(
+              config.spreadsheetId,
+              op.market,
+              op.product,
+              token,
+            );
+          } else if (op.type === 'SALE_ADJUSTMENT') {
+            await updateSaleAndLogInSheet(
+              config.spreadsheetId,
+              op.market,
+              op.productName,
+              op.rowIndex,
+              op.newCB,
+              op.newCash,
+              op.amountDelta,
+              op.paymentMode,
+              op.timestamp,
+              token,
+            );
+          }
+        } catch (err) {
+          failed = true;
+          remaining.push(op);
+          handleApiError(err);
+        }
+      }
+
+      setOfflineQueue(remaining);
+      isFlushingRef.current = false;
+
+      if (remaining.length === 0) {
+        await syncFromSpreadsheet(config, token);
+        showToast('Modifications envoyées vers Google Sheets.');
+      } else {
+        setIsSyncing(false);
+      }
+    },
+    [handleApiError, showToast, syncFromSpreadsheet],
+  );
+
   // Initialize Firebase Auth listener
   useEffect(() => {
     const unsubscribe = initAuth((nextUser, nextToken) => {
@@ -275,14 +345,27 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Auto-sync on mount/auth whenever both saved sheetConfig & accessToken exist
+  // Auto-flush queued edits then sync whenever saved sheetConfig & accessToken exist
   useEffect(() => {
-    if (sheetConfig && accessToken) {
+    if (!sheetConfig || !accessToken || !navigator.onLine) return;
+    if (offlineQueue.length > 0) {
+      void flushQueueAndSync(sheetConfig, accessToken, offlineQueue);
+    } else {
       void syncFromSpreadsheet(sheetConfig, accessToken);
     }
     // Only trigger when accessToken transitions or spreadsheetId changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accessToken, sheetConfig?.spreadsheetId]);
+
+  // Auto-flush queued edits when browser regains internet connectivity
+  useEffect(() => {
+    const handleOnline = () => {
+      if (!sheetConfig || !accessToken || offlineQueue.length === 0) return;
+      void flushQueueAndSync(sheetConfig, accessToken, offlineQueue);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => window.removeEventListener('online', handleOnline);
+  }, [accessToken, flushQueueAndSync, offlineQueue, sheetConfig]);
 
   const connectionState: SyncConnectionState = useMemo(() => {
     if (!sheetConfig) return 'unconfigured';
@@ -319,6 +402,7 @@ export default function App() {
   const handleLinkSpreadsheetId = async (
     spreadsheetId: string,
     nameHint?: string,
+    tokenOverride?: string,
   ) => {
     const nextConfig: SheetConfig = {
       spreadsheetId,
@@ -329,7 +413,8 @@ export default function App() {
     saveSheetConfig(nextConfig);
     setErrorMessage(null);
 
-    if (!accessToken) {
+    const activeToken = tokenOverride ?? accessToken ?? getAccessToken();
+    if (!activeToken) {
       setStatusMessage(
         'Identifiant mémorisé de façon pérenne. Connectez-vous avec Google pour charger les onglets.',
       );
@@ -337,7 +422,7 @@ export default function App() {
       return;
     }
 
-    await syncFromSpreadsheet(nextConfig, accessToken);
+    await syncFromSpreadsheet(nextConfig, activeToken);
     showToast('Google Sheet lié et synchronisé.');
   };
 
@@ -358,7 +443,7 @@ export default function App() {
     openGoogleSheetPicker(
       token,
       (file) => {
-        void handleLinkSpreadsheetId(file.id, file.name);
+        void handleLinkSpreadsheetId(file.id, file.name, token);
       },
       (msg) => {
         setErrorMessage(msg);
@@ -391,6 +476,7 @@ export default function App() {
           await handleLinkSpreadsheetId(
             created.spreadsheetId,
             created.spreadsheetName,
+            token,
           );
           showToast('Modèle créé dans Google Drive et associé.');
         } catch (err) {
@@ -404,61 +490,7 @@ export default function App() {
 
   const executeFlushOfflineQueue = async () => {
     if (!sheetConfig || !accessToken || offlineQueue.length === 0) return;
-    setIsSyncing(true);
-    setErrorMessage(null);
-    const remaining: OfflineOperation[] = [];
-    let failed = false;
-
-    for (const op of offlineQueue) {
-      if (failed) {
-        remaining.push(op);
-        continue;
-      }
-      try {
-        if (op.type === 'CREATE_MARKET') {
-          await createMarketTabInSheet(
-            sheetConfig.spreadsheetId,
-            op.marketTitle,
-            accessToken,
-          );
-        } else if (
-          op.type === 'ADD_PRODUCT' ||
-          op.type === 'EDIT_PRODUCT'
-        ) {
-          await writeProductRowInSheet(
-            sheetConfig.spreadsheetId,
-            op.market,
-            op.product,
-            accessToken,
-          );
-        } else if (op.type === 'SALE_ADJUSTMENT') {
-          await updateSaleAndLogInSheet(
-            sheetConfig.spreadsheetId,
-            op.market,
-            op.productName,
-            op.rowIndex,
-            op.newCB,
-            op.newCash,
-            op.amountDelta,
-            op.paymentMode,
-            op.timestamp,
-            accessToken,
-          );
-        }
-      } catch (err) {
-        failed = true;
-        remaining.push(op);
-        handleApiError(err);
-      }
-    }
-
-    setOfflineQueue(remaining);
-    setIsSyncing(false);
-
-    if (remaining.length === 0) {
-      await syncFromSpreadsheet(sheetConfig, accessToken);
-      showToast('File locale synchronisée avec Google Sheets.');
-    }
+    await flushQueueAndSync(sheetConfig, accessToken, offlineQueue);
   };
 
   const requestFlushOfflineQueue = () => {
