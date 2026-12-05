@@ -1,0 +1,6 @@
+{
+  "name": "Suivi Marché",
+  "description": "Caisse enregistreuse tactile et suivi des ventes pour marchés de Noël connecté à Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
