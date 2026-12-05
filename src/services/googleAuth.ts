@@ -1,12 +1,12 @@
-import {initializeApp, getApps, getApp} from 'firebase/app';
+import {initializeApp, getApps, getApp, type FirebaseApp} from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  type Auth,
   type User,
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
 
 export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/spreadsheets',
@@ -14,8 +14,40 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.metadata.readonly',
 ] as const;
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+const localConfigModules = import.meta.glob<{default: Record<string, string>}>(
+  '../../firebase-applet-config.json',
+  {eager: true},
+);
+const localConfig = Object.values(localConfigModules)[0]?.default ?? {};
+
+const firebaseConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || localConfig.apiKey || '',
+  authDomain:
+    import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || localConfig.authDomain || '',
+  projectId:
+    import.meta.env.VITE_FIREBASE_PROJECT_ID || localConfig.projectId || '',
+  storageBucket:
+    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET ||
+    localConfig.storageBucket ||
+    '',
+  messagingSenderId:
+    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    localConfig.messagingSenderId ||
+    '',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || localConfig.appId || '',
+};
+
+const isFirebaseConfigured = Boolean(
+  firebaseConfig.apiKey && firebaseConfig.authDomain && firebaseConfig.projectId,
+);
+
+let app: FirebaseApp | null = null;
+let auth: Auth | null = null;
+
+if (isFirebaseConfigured) {
+  app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+  auth = getAuth(app);
+}
 
 const provider = new GoogleAuthProvider();
 for (const scope of WORKSPACE_SCOPES) {
@@ -29,6 +61,10 @@ let cachedAccessToken: string | null = null;
 export function initAuth(
   onAuthReady: (user: User | null, accessToken: string | null) => void,
 ) {
+  if (!auth) {
+    onAuthReady(null, null);
+    return () => {};
+  }
   return onAuthStateChanged(auth, (user) => {
     if (user) {
       if (cachedAccessToken) {
@@ -48,6 +84,11 @@ export async function googleSignIn(): Promise<{
   user: User;
   accessToken: string;
 }> {
+  if (!auth) {
+    throw new Error(
+      'Configuration Firebase manquante. Définissez les variables VITE_FIREBASE_* (ou firebase-applet-config.json).',
+    );
+  }
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, provider);
@@ -74,5 +115,7 @@ export function clearAccessToken(): void {
 
 export async function logoutGoogle(): Promise<void> {
   cachedAccessToken = null;
-  await auth.signOut();
+  if (auth) {
+    await auth.signOut();
+  }
 }
