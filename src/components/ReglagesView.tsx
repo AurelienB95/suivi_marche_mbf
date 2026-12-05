@@ -189,12 +189,16 @@ export const ReglagesView: React.FC<ReglagesViewProps> = ({
                       : connectionState === 'offline_queued'
                         ? `Fichier lié : ${sheetConfig.spreadsheetName} (synchronisation en attente)`
                         : `Erreur sur le fichier : ${sheetConfig.spreadsheetName}`
-                  : 'Mode Démo actif (aucun fichier Google Sheet configuré)'}
+                  : 'Aucun fichier Google Sheet associé'}
               </p>
-              {(statusMessage || connectionState === 'needs_auth') && (
+              {(statusMessage ||
+                connectionState === 'needs_auth' ||
+                connectionState === 'unconfigured') && (
                 <p className="mt-0.5 text-xs opacity-90">
                   {statusMessage ??
-                    'Liaison conservée automatiquement. Réactivez votre session Google pour synchroniser en direct sans resélectionner le fichier.'}
+                    (connectionState === 'needs_auth'
+                      ? 'Liaison conservée automatiquement. Réactivez votre session Google pour synchroniser en direct sans resélectionner le fichier.'
+                      : 'Connectez votre compte Google ci-dessus, puis choisissez votre fichier dans Google Drive ou collez son lien.')}
                 </p>
               )}
               {errorMessage && (
@@ -278,7 +282,7 @@ export const ReglagesView: React.FC<ReglagesViewProps> = ({
               className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-4 py-2 text-sm font-medium text-red-700 transition-colors hover:bg-red-50 disabled:opacity-50 dark:border-red-900 dark:bg-slate-900 dark:text-red-400 dark:hover:bg-red-950/50 whitespace-nowrap"
             >
               <Unlink className="h-4 w-4" aria-hidden="true" />
-              <span>Revenir au Mode Démo</span>
+              <span>Dissocier ce fichier</span>
             </button>
           )}
         </div>

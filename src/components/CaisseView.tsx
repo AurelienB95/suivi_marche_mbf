@@ -28,6 +28,7 @@ interface CaisseViewProps {
   onOpenEditProduct: (product: Product) => void;
   onSaleDelta: (product: Product, mode: PaymentMode, delta: 1 | -1) => void;
   onInitializeHeaders: (marketTitle: string) => void;
+  onGoToSettings: () => void;
 }
 
 export const CaisseView: React.FC<CaisseViewProps> = ({
@@ -40,6 +41,7 @@ export const CaisseView: React.FC<CaisseViewProps> = ({
   onOpenEditProduct,
   onSaleDelta,
   onInitializeHeaders,
+  onGoToSettings,
 }) => {
   const [layoutMode, setLayoutMode] = useState<CaisseLayoutMode>(() =>
     loadCaisseLayoutPreference(),
@@ -222,19 +224,35 @@ export const CaisseView: React.FC<CaisseViewProps> = ({
             aria-hidden="true"
           />
           <h2 className="mt-3 text-base font-bold text-slate-900 dark:text-white">
-            Aucun onglet de marché disponible
+            {isSheetConnected
+              ? 'Aucun onglet de marché disponible'
+              : 'Aucun Google Sheet associé'}
           </h2>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Créez votre premier marché pour commencer à encaisser vos ventes.
+            {isSheetConnected
+              ? 'Créez votre premier marché pour commencer à encaisser vos ventes.'
+              : 'Connectez votre compte Google et sélectionnez votre Google Sheet dans les réglages pour charger vos marchés.'}
           </p>
-          <button
-            type="button"
-            onClick={onOpenNewMarket}
-            className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800"
-          >
-            <Plus className="h-4 w-4" aria-hidden="true" />
-            <span>Créer un marché</span>
-          </button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
+            {!isSheetConnected ? (
+              <button
+                type="button"
+                onClick={onGoToSettings}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800"
+              >
+                <span>Configurer Google Sheets</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onOpenNewMarket}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Créer un marché</span>
+              </button>
+            )}
+          </div>
         </div>
       ) : activeMarket.products.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center dark:border-slate-700 dark:bg-slate-900">

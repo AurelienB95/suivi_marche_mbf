@@ -72,7 +72,7 @@ export type OfflineOperation =
     };
 
 export type SyncConnectionState =
-  | 'demo'
+  | 'unconfigured'
   | 'connected'
   | 'needs_auth'
   | 'offline_queued'

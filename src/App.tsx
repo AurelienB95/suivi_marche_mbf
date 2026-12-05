@@ -23,15 +23,13 @@ import {
   applySaleDelta,
   roundCurrency,
 } from './utils/sheetsLogic';
-import {createDemoDataset} from './utils/demoData';
 import {
+  clearLegacyDemoStorage,
   loadCachedSheetData,
-  loadDemoSnapshot,
   loadOfflineQueue,
   loadSheetConfig,
   loadThemePreference,
   saveCachedSheetData,
-  saveDemoSnapshot,
   saveOfflineQueue,
   saveSheetConfig,
   saveThemePreference,
@@ -83,8 +81,9 @@ export default function App() {
     getAccessToken(),
   );
 
-  // Market & Journal state initialized seamlessly from saved cache or demo data
+  // Market & Journal state initialized from saved Sheet cache (empty until a Sheet is linked)
   const initialSnapshot = useMemo(() => {
+    clearLegacyDemoStorage();
     const savedConfig = loadSheetConfig();
     if (savedConfig) {
       return (
@@ -95,7 +94,11 @@ export default function App() {
         }
       );
     }
-    return loadDemoSnapshot() ?? {...createDemoDataset(), lastSyncedAt: null};
+    return {
+      markets: [],
+      journal: [],
+      lastSyncedAt: null,
+    };
   }, []);
 
   const [markets, setMarkets] = useState<MarketTab[]>(initialSnapshot.markets);
@@ -168,19 +171,13 @@ export default function App() {
     }
   }, [theme]);
 
-  // Persist markets & journal to local cache (either Sheet mirror or Demo snapshot)
+  // Persist markets & journal to local cache when linked to a Google Sheet
   useEffect(() => {
     if (sheetConfig) {
       saveCachedSheetData({
         markets,
         journal,
         lastSyncedAt: new Date().toISOString(),
-      });
-    } else {
-      saveDemoSnapshot({
-        markets,
-        journal,
-        lastSyncedAt: null,
       });
     }
   }, [markets, journal, sheetConfig]);
@@ -287,7 +284,7 @@ export default function App() {
   }, [accessToken, sheetConfig?.spreadsheetId]);
 
   const connectionState: SyncConnectionState = useMemo(() => {
-    if (!sheetConfig) return 'demo';
+    if (!sheetConfig) return 'unconfigured';
     if (errorMessage) return 'error';
     if (!accessToken) return 'needs_auth';
     if (offlineQueue.length > 0) return 'offline_queued';
@@ -474,7 +471,7 @@ export default function App() {
     setJournal((prev) => [...prev, newLog]);
 
     if (!sheetConfig) {
-      return; // Demo mode persists locally via effect
+      return;
     }
 
     const enqueueSale = () => {
@@ -694,8 +691,8 @@ export default function App() {
     setConfirmDialog({
       title: 'Dissocier le Google Sheet ?',
       description:
-        "L'application reviendra au jeu de données de démonstration local sans supprimer votre fichier sur Google Drive.",
-      confirmLabel: 'Revenir au Mode Démo',
+        "L'application sera déconnectée de ce classeur sans supprimer vos données sur Google Drive.",
+      confirmLabel: 'Dissocier ce fichier',
       variant: 'danger',
       action: () => {
         setSheetConfig(null);
@@ -703,16 +700,12 @@ export default function App() {
         saveCachedSheetData(null);
         setOfflineQueue([]);
         saveOfflineQueue([]);
-        const demo = loadDemoSnapshot() ?? {
-          ...createDemoDataset(),
-          lastSyncedAt: null,
-        };
-        setMarkets(demo.markets);
-        setJournal(demo.journal);
-        setActiveMarketTitle(demo.markets[0]?.title ?? '');
+        setMarkets([]);
+        setJournal([]);
+        setActiveMarketTitle('');
         setErrorMessage(null);
         setStatusMessage(null);
-        showToast('Mode Démo restauré.');
+        showToast('Google Sheet dissocié.');
       },
     });
   };
@@ -811,6 +804,7 @@ export default function App() {
             }
             onSaleDelta={handleSaleDelta}
             onInitializeHeaders={handleInitializeHeaders}
+            onGoToSettings={() => setActiveTab('reglages')}
           />
         )}
 

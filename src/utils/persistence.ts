@@ -11,9 +11,18 @@ const KEYS = {
   CACHED_DATA: 'suivi_marche_cached_data_v1',
   OFFLINE_QUEUE: 'suivi_marche_offline_queue_v1',
   THEME: 'suivi_marche_theme_v1',
-  DEMO_DATA: 'suivi_marche_demo_data_v1',
   CAISSE_LAYOUT: 'suivi_marche_caisse_layout_v1',
 } as const;
+
+const LEGACY_DEMO_KEY = 'suivi_marche_demo_data_v1';
+
+export function clearLegacyDemoStorage(): void {
+  try {
+    localStorage.removeItem(LEGACY_DEMO_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export type CaisseLayoutMode = 'cards' | 'list';
 
@@ -92,27 +101,7 @@ export function saveOfflineQueue(queue: OfflineOperation[]): void {
   }
 }
 
-export function loadDemoSnapshot(): CachedSheetSnapshot | null {
-  try {
-    const raw = localStorage.getItem(KEYS.DEMO_DATA);
-    if (!raw) return null;
-    return JSON.parse(raw) as CachedSheetSnapshot;
-  } catch {
-    return null;
-  }
-}
 
-export function saveDemoSnapshot(snapshot: CachedSheetSnapshot | null): void {
-  try {
-    if (!snapshot) {
-      localStorage.removeItem(KEYS.DEMO_DATA);
-      return;
-    }
-    localStorage.setItem(KEYS.DEMO_DATA, JSON.stringify(snapshot));
-  } catch {
-    // ignore
-  }
-}
 
 export function loadThemePreference(): ThemeMode {
   try {
