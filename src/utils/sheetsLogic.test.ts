@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   applySaleDelta,
   buildProductRowValues,
+  computeDailyKpisFromJournal,
   computeHourlySeries,
   computeMarketKpis,
   extractSpreadsheetId,
+  getAvailableJournalDates,
   hasValidMarketHeaders,
   parseFrenchNumber,
+  parseJournalDate,
   parseJournalRows,
   parseMarketSheetRows,
   REQUIRED_MARKET_HEADERS,
@@ -114,7 +117,7 @@ test('computeMarketKpis computes total revenue, CB, cash, and margin', () => {
   assert.equal(kpis.totalUnits, 11);
 });
 
-test('parseMarketSheetRows and parseJournalRows handle valid and incomplete sheets', () => {
+test('parseMarketSheetRows and parseJournalRows handle valid, French, and serial dates', () => {
   assert.equal(hasValidMarketHeaders([...REQUIRED_MARKET_HEADERS]), true);
   assert.equal(hasValidMarketHeaders(['Autre', 'Colonne']), false);
 
@@ -134,33 +137,73 @@ test('parseMarketSheetRows and parseJournalRows handle valid and incomplete shee
     ['Date/Heure', 'Marché', 'Produit', 'Montant', 'Mode de paiement'],
     ['2026-12-05T10:15:00.000Z', 'Saint-Péray 2026', 'Vin chaud', '4,00', 'CB'],
     ['2026-12-05T10:30:00.000Z', 'Saint-Péray 2026', 'Vin chaud', '-4,00', 'CB'],
+    ['06/12/2026 14:20:00', 'Saint-Péray 2026', 'Bougie', '12,00', 'Espèces'],
   ]);
-  assert.equal(journal.length, 2);
+  assert.equal(journal.length, 3);
   assert.equal(journal[1].amount, -4);
   assert.equal(journal[1].paymentMode, 'CB');
+  assert.equal(journal[2].paymentMode, 'Espèces');
+
+  const serialDt = parseJournalDate(46362.5);
+  assert.ok(serialDt instanceof Date);
 });
 
-test('computeHourlySeries builds hourly point-in-time and cumulative curves', () => {
-  const mkDate = (h: number) => {
-    const d = new Date(2026, 11, 5, h, 15, 0, 0);
+test('getAvailableJournalDates, computeDailyKpisFromJournal, and computeHourlySeries filter by market and day', () => {
+  const mkDate = (day: number, h: number) => {
+    const d = new Date(2026, 11, day, h, 15, 0, 0);
     return d.toISOString();
   };
+  const products: Product[] = [
+    {
+      id: 'p1',
+      rowIndex: 2,
+      name: 'Vin chaud',
+      purchasePrice: 1,
+      salePrice: 4,
+      salesCB: 4,
+      salesCash: 2,
+    },
+    {
+      id: 'p2',
+      rowIndex: 3,
+      name: 'Bougie',
+      purchasePrice: 4,
+      salePrice: 12,
+      salesCB: 2,
+      salesCash: 1,
+    },
+  ];
   const entries: JournalEntry[] = [
-    {id: '1', timestamp: mkDate(10), market: 'M1', product: 'A', amount: 12, paymentMode: 'CB'},
-    {id: '2', timestamp: mkDate(10), market: 'M1', product: 'B', amount: 8, paymentMode: 'Espèces'},
-    {id: '3', timestamp: mkDate(12), market: 'M1', product: 'A', amount: 15, paymentMode: 'CB'},
-    {id: '4', timestamp: mkDate(12), market: 'M2', product: 'C', amount: 30, paymentMode: 'CB'},
+    {id: '1', timestamp: mkDate(5, 10), market: 'M1', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '2', timestamp: mkDate(5, 10), market: 'M1', product: 'Bougie', amount: 12, paymentMode: 'Espèces'},
+    {id: '3', timestamp: mkDate(6, 14), market: 'M1', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '4', timestamp: mkDate(6, 14), market: 'M1', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '5', timestamp: mkDate(6, 14), market: 'M1', product: 'Vin chaud', amount: -4, paymentMode: 'CB'},
+    {id: '6', timestamp: mkDate(6, 16), market: 'M2', product: 'Bougie', amount: 12, paymentMode: 'CB'},
   ];
 
-  const m1Only = computeHourlySeries(entries, 'M1', '2026-12-05');
-  const idx10 = m1Only.labels.indexOf('10h');
-  const idx12 = m1Only.labels.indexOf('12h');
-  assert.equal(m1Only.hourlySales[idx10], 20);
-  assert.equal(m1Only.cumulativeSales[idx10], 20);
-  assert.equal(m1Only.hourlySales[idx12], 15);
-  assert.equal(m1Only.cumulativeSales[idx12], 35);
+  const datesM1 = getAvailableJournalDates(entries, 'M1');
+  assert.deepEqual(datesM1, ['2026-12-06', '2026-12-05']);
 
-  const all = computeHourlySeries(entries, 'ALL', '2026-12-05');
-  assert.equal(all.hourlySales[all.labels.indexOf('12h')], 45);
-  assert.equal(all.cumulativeSales[all.labels.length - 1], 65);
+  const day5M1 = computeDailyKpisFromJournal(entries, products, 'M1', '2026-12-05');
+  assert.equal(day5M1.kpis.totalCB, 4);
+  assert.equal(day5M1.kpis.totalCash, 12);
+  assert.equal(day5M1.kpis.totalRevenue, 16);
+  assert.equal(day5M1.kpis.totalUnits, 2);
+  // Margin: (4-1) + (12-4) = 11
+  assert.equal(day5M1.kpis.totalMargin, 11);
+
+  const day6M1 = computeDailyKpisFromJournal(entries, products, 'M1', '2026-12-06');
+  assert.equal(day6M1.kpis.totalCB, 4);
+  assert.equal(day6M1.kpis.totalUnits, 1);
+  assert.equal(day6M1.kpis.totalMargin, 3);
+
+  const hourlyDay5 = computeHourlySeries(entries, 'M1', '2026-12-05');
+  assert.equal(hourlyDay5.hourlySales[hourlyDay5.labels.indexOf('10h')], 16);
+  assert.equal(hourlyDay5.cumulativeSales[hourlyDay5.labels.length - 1], 16);
+
+  const hourlyAllM1 = computeHourlySeries(entries, 'M1', 'ALL');
+  assert.equal(hourlyAllM1.hourlySales[hourlyAllM1.labels.indexOf('10h')], 16);
+  assert.equal(hourlyAllM1.hourlySales[hourlyAllM1.labels.indexOf('14h')], 4);
+  assert.equal(hourlyAllM1.cumulativeSales[hourlyAllM1.labels.length - 1], 20);
 });

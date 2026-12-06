@@ -1,31 +1,40 @@
 import React, {useMemo, useState} from 'react';
 import {
-  Chart as ChartJS,
+  BarController,
+  BarElement,
   CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  Tooltip,
+  Chart as ChartJS,
   Legend,
-  Filler,
+  LinearScale,
+  LineController,
+  LineElement,
+  PointElement,
+  Tooltip,
+  type ChartData,
   type ChartOptions,
 } from 'chart.js';
-import {Line} from 'react-chartjs-2';
+import {Chart} from 'react-chartjs-2';
 import type {JournalEntry, MarketTab, ThemeMode} from '../types/pos';
 import {
+  computeDailyKpisFromJournal,
   computeHourlySeries,
   computeMarketKpis,
   formatEuro,
+  getAvailableJournalDates,
+  parseJournalDate,
+  toLocalDateKey,
 } from '../utils/sheetsLogic';
 
 ChartJS.register(
   CategoryScale,
   LinearScale,
+  BarController,
+  BarElement,
+  LineController,
   PointElement,
   LineElement,
   Tooltip,
   Legend,
-  Filler,
 );
 
 interface RapportsViewProps {
@@ -35,6 +44,19 @@ interface RapportsViewProps {
   theme: ThemeMode;
 }
 
+function formatFrenchDayOption(dateKey: string, todayKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  if (!y || !m || !d) return dateKey;
+  const dt = new Date(y, m - 1, d);
+  const formatted = dt.toLocaleDateString('fr-FR', {
+    weekday: 'short',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+  return dateKey === todayKey ? `${formatted} (aujourd'hui)` : formatted;
+}
+
 export const RapportsView: React.FC<RapportsViewProps> = ({
   markets,
   activeMarketTitle,
@@ -42,11 +64,24 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
   theme,
 }) => {
   const [scope, setScope] = useState<string>(activeMarketTitle || 'ALL');
+  const [dayFilter, setDayFilter] = useState<string>('ALL');
 
   const effectiveScope =
     scope === 'ALL' || markets.some((m) => m.title === scope)
       ? scope
       : markets[0]?.title ?? 'ALL';
+
+  const availableDates = useMemo(
+    () => getAvailableJournalDates(journal, effectiveScope),
+    [journal, effectiveScope],
+  );
+
+  const effectiveDay =
+    dayFilter === 'ALL' || availableDates.includes(dayFilter)
+      ? dayFilter
+      : 'ALL';
+
+  const todayKey = toLocalDateKey(new Date());
 
   const scopedProducts = useMemo(() => {
     if (effectiveScope === 'ALL') {
@@ -55,69 +90,78 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     return markets.find((m) => m.title === effectiveScope)?.products ?? [];
   }, [markets, effectiveScope]);
 
-  const kpis = useMemo(
+  const allMarketKpis = useMemo(
     () => computeMarketKpis(scopedProducts),
     [scopedProducts],
   );
 
+  const dailyReport = useMemo(
+    () =>
+      computeDailyKpisFromJournal(
+        journal,
+        scopedProducts,
+        effectiveScope,
+        effectiveDay,
+      ),
+    [journal, scopedProducts, effectiveScope, effectiveDay],
+  );
+
+  const kpis = effectiveDay === 'ALL' ? allMarketKpis : dailyReport.kpis;
+
   const hourly = useMemo(
-    () => computeHourlySeries(journal, effectiveScope),
-    [journal, effectiveScope],
+    () => computeHourlySeries(journal, effectiveScope, effectiveDay),
+    [journal, effectiveScope, effectiveDay],
   );
 
   const recentLogs = useMemo(() => {
-    const filtered =
-      effectiveScope === 'ALL'
-        ? journal
-        : journal.filter((e) => e.market === effectiveScope);
-    return [...filtered]
-      .sort(
-        (a, b) =>
-          new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
-      )
-      .slice(0, 12);
-  }, [journal, effectiveScope]);
+    const sorted = [...dailyReport.filteredEntries].sort((a, b) => {
+      const ta = parseJournalDate(a.timestamp)?.getTime() ?? 0;
+      const tb = parseJournalDate(b.timestamp)?.getTime() ?? 0;
+      return tb - ta;
+    });
+    return effectiveDay === 'ALL' ? sorted.slice(0, 20) : sorted;
+  }, [dailyReport.filteredEntries, effectiveDay]);
 
   const isDark = theme === 'dark';
 
-  const chartData = useMemo(
+  const chartData = useMemo<ChartData<'bar' | 'line', number[], string>>(
     () => ({
       labels: hourly.labels,
       datasets: [
         {
-          label: 'Ventes par tranche horaire (€)',
-          data: hourly.hourlySales,
-          borderColor: isDark ? '#60a5fa' : '#1d4ed8',
-          backgroundColor: isDark
-            ? 'rgba(96, 165, 250, 0.16)'
-            : 'rgba(29, 78, 216, 0.12)',
-          borderWidth: 2.5,
-          pointRadius: 3.5,
-          pointHoverRadius: 6,
-          fill: true,
-          tension: 0.35,
-          yAxisID: 'y',
-        },
-        {
-          label: 'Chiffre d’affaires cumulé (€)',
+          type: 'line' as const,
+          label: 'CA cumulé (€)',
           data: hourly.cumulativeSales,
           borderColor: isDark ? '#34d399' : '#15803d',
-          backgroundColor: isDark
-            ? 'rgba(52, 211, 153, 0.08)'
-            : 'rgba(21, 128, 61, 0.06)',
+          backgroundColor: isDark ? '#34d399' : '#15803d',
           borderWidth: 3,
-          pointRadius: 3,
+          pointRadius: 4,
           pointHoverRadius: 6,
           fill: false,
-          tension: 0.3,
+          tension: 0.15,
           yAxisID: 'y1',
+          order: 1,
+        },
+        {
+          type: 'bar' as const,
+          label: 'Ventes sur 1h (€)',
+          data: hourly.hourlySales,
+          backgroundColor: isDark
+            ? 'rgba(96, 165, 250, 0.72)'
+            : 'rgba(29, 78, 216, 0.78)',
+          borderColor: isDark ? '#93c5fd' : '#1e40af',
+          borderWidth: 1,
+          borderRadius: 6,
+          maxBarThickness: 36,
+          yAxisID: 'y',
+          order: 2,
         },
       ],
     }),
     [hourly, isDark],
   );
 
-  const chartOptions = useMemo<ChartOptions<'line'>>(
+  const chartOptions = useMemo<ChartOptions<'bar' | 'line'>>(
     () => ({
       responsive: true,
       maintainAspectRatio: false,
@@ -151,9 +195,19 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           borderWidth: 1,
           padding: 10,
           callbacks: {
+            title: (items) => {
+              const label = items[0]?.label ?? '';
+              const h = Number.parseInt(label, 10);
+              if (!Number.isNaN(h)) {
+                return `Tranche ${String(h).padStart(2, '0')}h00 – ${String(
+                  (h + 1) % 24,
+                ).padStart(2, '0')}h00`;
+              }
+              return label;
+            },
             label: (ctx) => {
               const val = Number(ctx.parsed.y ?? 0);
-              return `${ctx.dataset.label}: ${formatEuro(val)}`;
+              return `${ctx.dataset.label} : ${formatEuro(val)}`;
             },
           },
         },
@@ -161,7 +215,7 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
       scales: {
         x: {
           grid: {
-            color: isDark ? 'rgba(148, 163, 184, 0.1)' : 'rgba(15, 23, 42, 0.06)',
+            display: false,
           },
           ticks: {
             color: isDark ? '#94a3b8' : '#64748b',
@@ -172,9 +226,10 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           type: 'linear',
           position: 'left',
           beginAtZero: true,
+          grace: '12%',
           title: {
             display: true,
-            text: 'Ventes / heure (€)',
+            text: 'Ventes sur 1h (€)',
             color: isDark ? '#60a5fa' : '#1d4ed8',
             font: {size: 11, weight: 600},
           },
@@ -191,9 +246,10 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           type: 'linear',
           position: 'right',
           beginAtZero: true,
+          grace: '12%',
           title: {
             display: true,
-            text: 'Cumul journée (€)',
+            text: 'CA cumulé (€)',
             color: isDark ? '#34d399' : '#15803d',
             font: {size: 11, weight: 600},
           },
@@ -215,42 +271,67 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     kpis.totalRevenue > 0
       ? Math.round((kpis.totalCB / kpis.totalRevenue) * 100)
       : 0;
-  const cashShare =
-    kpis.totalRevenue > 0 ? 100 - cbShare : 0;
+  const cashShare = kpis.totalRevenue > 0 ? 100 - cbShare : 0;
 
   return (
     <section aria-label="Rapports et statistiques" className="space-y-5">
-      {/* Scope Filter Header */}
-      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800 dark:bg-slate-900">
+      {/* Scope & Day Filter Header */}
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between dark:border-slate-800 dark:bg-slate-900">
         <div>
           <h2 className="text-lg font-bold text-slate-900 dark:text-white">
             Tableau de bord des ventes
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Indicateurs financiers et courbe d'affluence horaire ({hourly.activeDateLabel})
+            {effectiveDay === 'ALL'
+              ? 'Vue globale du marché (tous les jours confondus)'
+              : `Bilan du ${formatFrenchDayOption(effectiveDay, todayKey)}`}
           </p>
         </div>
 
-        <div className="w-full sm:w-64">
-          <label
-            htmlFor="reports-market-filter"
-            className="sr-only"
-          >
-            Périmètre du rapport
-          </label>
-          <select
-            id="reports-market-filter"
-            value={effectiveScope}
-            onChange={(e) => setScope(e.target.value)}
-            className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
-          >
-            <option value="ALL">Tous les marchés</option>
-            {markets.map((m) => (
-              <option key={m.title} value={m.title}>
-                {m.title}
-              </option>
-            ))}
-          </select>
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:w-auto">
+          <div className="sm:w-56">
+            <label
+              htmlFor="reports-market-filter"
+              className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400"
+            >
+              Marché
+            </label>
+            <select
+              id="reports-market-filter"
+              value={effectiveScope}
+              onChange={(e) => setScope(e.target.value)}
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+            >
+              <option value="ALL">Tous les marchés</option>
+              {markets.map((m) => (
+                <option key={m.title} value={m.title}>
+                  {m.title}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sm:w-64">
+            <label
+              htmlFor="reports-day-filter"
+              className="mb-1 block text-xs font-medium text-slate-500 dark:text-slate-400"
+            >
+              Période / Jour
+            </label>
+            <select
+              id="reports-day-filter"
+              value={effectiveDay}
+              onChange={(e) => setDayFilter(e.target.value)}
+              className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
+            >
+              <option value="ALL">Tout le marché (tous les jours)</option>
+              {availableDates.map((dateKey) => (
+                <option key={dateKey} value={dateKey}>
+                  {formatFrenchDayOption(dateKey, todayKey)}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
 
@@ -258,7 +339,9 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Chiffre d'Affaires total
+            {effectiveDay === 'ALL'
+              ? "Chiffre d'Affaires total"
+              : "Chiffre d'Affaires du jour"}
           </p>
           <p
             data-testid="kpi-total-revenue"
@@ -303,7 +386,9 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
 
         <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Marge globale dégagée
+            {effectiveDay === 'ALL'
+              ? 'Marge globale dégagée'
+              : 'Marge dégagée ce jour'}
           </p>
           <p
             data-testid="kpi-total-margin"
@@ -317,14 +402,19 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
         </div>
       </div>
 
-      {/* Dual-Curve Chart.js Graph */}
+      {/* Mixed Bar (1h spikes) + Cumulative Line Chart.js Graph */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
         <div className="mb-3 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
           <h3 className="text-base font-bold text-slate-900 dark:text-white">
-            Évolution horaire & cumul journalier
+            Pics de ventes par heure (1h) & CA cumulé
           </h3>
           <span className="text-xs text-slate-500 dark:text-slate-400">
-            Source : onglet Journal_Ventes
+            {effectiveDay === 'ALL'
+              ? 'Source : Journal_Ventes (tous les jours)'
+              : `Source : Journal_Ventes (${formatFrenchDayOption(
+                  effectiveDay,
+                  todayKey,
+                )})`}
           </span>
         </div>
 
@@ -332,14 +422,65 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           data-testid="hourly-sales-chart"
           className="relative h-72 w-full sm:h-80"
         >
-          <Line data={chartData} options={chartOptions} />
+          <Chart type="bar" data={chartData} options={chartOptions} />
         </div>
       </div>
 
-      {/* Latest Journal_Ventes rows */}
+      {/* Product breakdown when viewing a specific day */}
+      {effectiveDay !== 'ALL' && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+          <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            Ventes par produit sur la journée
+          </h3>
+          {dailyReport.productBreakdown.length === 0 ? (
+            <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
+              Aucune vente enregistrée pour cette journée.
+            </p>
+          ) : (
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    <th className="py-2 pr-3 font-medium">Produit</th>
+                    <th className="py-2 pr-3 text-right font-medium">CB</th>
+                    <th className="py-2 pr-3 text-right font-medium">Espèces</th>
+                    <th className="py-2 pr-3 text-right font-medium">CA</th>
+                    <th className="py-2 text-right font-medium">Marge</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {dailyReport.productBreakdown.map((item) => (
+                    <tr key={item.productName}>
+                      <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-white">
+                        {item.productName}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-blue-700 dark:text-blue-400">
+                        {item.unitsCB}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-emerald-700 dark:text-emerald-400">
+                        {item.unitsCash}
+                      </td>
+                      <td className="py-2.5 pr-3 text-right font-mono-tabular font-semibold text-slate-900 dark:text-white">
+                        {formatEuro(item.revenue)}
+                      </td>
+                      <td className="py-2.5 text-right font-mono-tabular text-xs text-slate-600 dark:text-slate-300">
+                        {formatEuro(item.margin)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Journal_Ventes rows */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
         <h3 className="text-base font-bold text-slate-900 dark:text-white">
-          Derniers mouvements enregistrés
+          {effectiveDay === 'ALL'
+            ? 'Derniers mouvements enregistrés'
+            : 'Mouvements de la journée'}
         </h3>
         {recentLogs.length === 0 ? (
           <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
@@ -350,7 +491,7 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                  <th className="py-2 pr-3 font-medium">Heure</th>
+                  <th className="py-2 pr-3 font-medium">Date & heure</th>
                   <th className="py-2 pr-3 font-medium">Produit</th>
                   <th className="py-2 pr-3 font-medium">Marché</th>
                   <th className="py-2 pr-3 font-medium">Mode</th>
@@ -359,17 +500,24 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {recentLogs.map((entry) => {
-                  const dt = new Date(entry.timestamp);
-                  const timeStr = Number.isNaN(dt.getTime())
+                  const dt = parseJournalDate(entry.timestamp);
+                  const timeStr = !dt
                     ? entry.timestamp
-                    : dt.toLocaleTimeString('fr-FR', {
-                        hour: '2-digit',
-                        minute: '2-digit',
-                      });
+                    : effectiveDay === 'ALL'
+                      ? dt.toLocaleString('fr-FR', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : dt.toLocaleTimeString('fr-FR', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
 
                   return (
                     <tr key={entry.id}>
-                      <td className="py-2.5 pr-3 font-mono-tabular text-xs text-slate-500 dark:text-slate-400">
+                      <td className="py-2.5 pr-3 font-mono-tabular text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {timeStr}
                       </td>
                       <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-white">

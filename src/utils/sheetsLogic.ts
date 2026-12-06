@@ -139,6 +139,45 @@ export function parseMarketSheetRows(rows: unknown[][]): {
   return {products, missingHeaders};
 }
 
+export function parseJournalDate(raw: unknown): Date | null {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000) {
+    // Google Sheets serial date (days since 1899-12-30)
+    const utcMs = Math.round((raw - 25569) * 86400 * 1000);
+    const dt = new Date(utcMs);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  const str = String(raw ?? '').trim();
+  if (!str) return null;
+
+  // Handle French DD/MM/YYYY HH:mm(:ss) format if edited manually in Sheets
+  const frMatch = str.match(
+    /^(\d{2})\/(\d{2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/,
+  );
+  if (frMatch) {
+    const [, dd, mm, yyyy, hh = '0', min = '0', ss = '0'] = frMatch;
+    const dt = new Date(
+      Number(yyyy),
+      Number(mm) - 1,
+      Number(dd),
+      Number(hh),
+      Number(min),
+      Number(ss),
+    );
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  const dt = new Date(str);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
+export function toLocalDateKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function parseJournalRows(rows: unknown[][]): JournalEntry[] {
   if (!rows || rows.length <= 1) return [];
   const entries: JournalEntry[] = [];
@@ -146,7 +185,8 @@ export function parseJournalRows(rows: unknown[][]): JournalEntry[] {
   for (let i = 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row || row.length < 5) continue;
-    const timestamp = String(row[0] ?? '').trim();
+    const parsedDate = parseJournalDate(row[0]);
+    const timestamp = parsedDate ? parsedDate.toISOString() : String(row[0] ?? '').trim();
     const market = String(row[1] ?? '').trim();
     const product = String(row[2] ?? '').trim();
     const amount = parseFrenchNumber(row[3]);
@@ -229,6 +269,126 @@ export function computeMarketKpis(products: Product[]): MarketKpis {
   };
 }
 
+export interface DailyProductBreakdown {
+  productName: string;
+  unitsCB: number;
+  unitsCash: number;
+  revenue: number;
+  margin: number;
+}
+
+export interface DailyReportResult {
+  kpis: MarketKpis;
+  productBreakdown: DailyProductBreakdown[];
+  filteredEntries: JournalEntry[];
+}
+
+export function getAvailableJournalDates(
+  entries: JournalEntry[],
+  marketFilter: string,
+): string[] {
+  const filtered =
+    marketFilter === 'ALL'
+      ? entries
+      : entries.filter((e) => e.market === marketFilter);
+
+  const dateSet = new Set<string>();
+  for (const entry of filtered) {
+    const dt = parseJournalDate(entry.timestamp);
+    if (!dt) continue;
+    dateSet.add(toLocalDateKey(dt));
+  }
+
+  return [...dateSet].sort((a, b) => b.localeCompare(a));
+}
+
+export function computeDailyKpisFromJournal(
+  entries: JournalEntry[],
+  referenceProducts: Product[],
+  marketFilter: string,
+  dayFilter: string,
+): DailyReportResult {
+  const productLookup = new Map<string, Product>();
+  for (const p of referenceProducts) {
+    if (!productLookup.has(p.name)) {
+      productLookup.set(p.name, p);
+    }
+  }
+
+  const filteredEntries = entries.filter((entry) => {
+    if (marketFilter !== 'ALL' && entry.market !== marketFilter) return false;
+    if (dayFilter === 'ALL') return true;
+    const dt = parseJournalDate(entry.timestamp);
+    return dt ? toLocalDateKey(dt) === dayFilter : false;
+  });
+
+  let totalCB = 0;
+  let totalCash = 0;
+  let totalMargin = 0;
+  let totalUnits = 0;
+
+  const breakdownMap = new Map<string, DailyProductBreakdown>();
+
+  for (const entry of filteredEntries) {
+    const matched = productLookup.get(entry.product);
+    let unitsDelta = 0;
+    let costDelta = 0;
+
+    if (entry.amount !== 0) {
+      if (matched && matched.salePrice > 0) {
+        unitsDelta = Math.round(entry.amount / matched.salePrice);
+        if (unitsDelta === 0) {
+          unitsDelta = entry.amount > 0 ? 1 : -1;
+        }
+        costDelta = unitsDelta * matched.purchasePrice;
+      } else {
+        unitsDelta = entry.amount > 0 ? 1 : -1;
+      }
+    }
+
+    const marginDelta = entry.amount - costDelta;
+    if (entry.paymentMode === 'CB') {
+      totalCB += entry.amount;
+    } else {
+      totalCash += entry.amount;
+    }
+    totalMargin += marginDelta;
+    totalUnits += unitsDelta;
+
+    const current = breakdownMap.get(entry.product) ?? {
+      productName: entry.product,
+      unitsCB: 0,
+      unitsCash: 0,
+      revenue: 0,
+      margin: 0,
+    };
+    if (entry.paymentMode === 'CB') {
+      current.unitsCB += unitsDelta;
+    } else {
+      current.unitsCash += unitsDelta;
+    }
+    current.revenue = roundCurrency(current.revenue + entry.amount);
+    current.margin = roundCurrency(current.margin + marginDelta);
+    breakdownMap.set(entry.product, current);
+  }
+
+  const productBreakdown = [...breakdownMap.values()]
+    .filter((item) => item.unitsCB !== 0 || item.unitsCash !== 0 || item.revenue !== 0)
+    .sort((a, b) => b.revenue - a.revenue);
+
+  return {
+    kpis: {
+      totalCB: roundCurrency(totalCB),
+      totalCash: roundCurrency(totalCash),
+      totalRevenue: roundCurrency(totalCB + totalCash),
+      totalMargin: roundCurrency(totalMargin),
+      totalUnits,
+    },
+    productBreakdown,
+    filteredEntries,
+  };
+}
+
 export interface HourlySeriesResult {
   labels: string[];
   hourlySales: number[];
@@ -236,21 +396,14 @@ export interface HourlySeriesResult {
   activeDateLabel: string;
 }
 
-function toLocalDateKey(date: Date): string {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
-
 /**
- * Aggregates Journal_Ventes entries into hourly point-in-time sales and
- * cumulative daily revenue curves for Chart.js.
+ * Aggregates Journal_Ventes entries into 1-hour buckets (sales per 1h) and
+ * cumulative revenue curve for Chart.js.
  */
 export function computeHourlySeries(
   entries: JournalEntry[],
   marketFilter: string,
-  preferredDate?: string,
+  dayFilter: string = 'ALL',
 ): HourlySeriesResult {
   const filteredByMarket =
     marketFilter === 'ALL'
@@ -259,29 +412,20 @@ export function computeHourlySeries(
 
   const parsedEntries: Array<{hour: number; dateKey: string; amount: number}> = [];
   for (const entry of filteredByMarket) {
-    const dt = new Date(entry.timestamp);
-    if (Number.isNaN(dt.getTime())) continue;
+    const dt = parseJournalDate(entry.timestamp);
+    if (!dt) continue;
+    const dateKey = toLocalDateKey(dt);
+    if (dayFilter !== 'ALL' && dateKey !== dayFilter) continue;
     parsedEntries.push({
       hour: dt.getHours(),
-      dateKey: toLocalDateKey(dt),
+      dateKey,
       amount: entry.amount,
     });
   }
 
-  // Pick today's date if it has entries, otherwise the most recent date with activity
-  const todayKey = preferredDate ?? toLocalDateKey(new Date());
-  const hasToday = parsedEntries.some((e) => e.dateKey === todayKey);
-  let targetDateKey = todayKey;
-  if (!hasToday && parsedEntries.length > 0) {
-    const sortedDates = [...new Set(parsedEntries.map((e) => e.dateKey))].sort();
-    targetDateKey = sortedDates[sortedDates.length - 1];
-  }
-
-  const dayEntries = parsedEntries.filter((e) => e.dateKey === targetDateKey);
-
   let minHour = 9;
   let maxHour = 21;
-  for (const item of dayEntries) {
+  for (const item of parsedEntries) {
     if (item.hour < minHour) minHour = item.hour;
     if (item.hour > maxHour) maxHour = item.hour;
   }
@@ -291,8 +435,11 @@ export function computeHourlySeries(
     hourlyMap.set(h, 0);
   }
 
-  for (const item of dayEntries) {
-    hourlyMap.set(item.hour, roundCurrency((hourlyMap.get(item.hour) ?? 0) + item.amount));
+  for (const item of parsedEntries) {
+    hourlyMap.set(
+      item.hour,
+      roundCurrency((hourlyMap.get(item.hour) ?? 0) + item.amount),
+    );
   }
 
   const labels: string[] = [];
@@ -312,7 +459,7 @@ export function computeHourlySeries(
     labels,
     hourlySales,
     cumulativeSales,
-    activeDateLabel: targetDateKey,
+    activeDateLabel: dayFilter === 'ALL' ? 'Tous les jours' : dayFilter,
   };
 }
 
