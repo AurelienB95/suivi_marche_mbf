@@ -160,6 +160,14 @@ export function parseJournalDate(raw: unknown): Date | null {
   const str = String(raw ?? '').trim();
   if (!str) return null;
 
+  // Numeric serial date stored as text (e.g. "46368.5")
+  if (/^\d{5}(\.\d+)?$/.test(str)) {
+    const serial = Number(str);
+    if (Number.isFinite(serial) && serial > 20000) {
+      return parseJournalDate(serial);
+    }
+  }
+
   // Date-only YYYY-MM-DD (avoid JS UTC-midnight shift in negative UTC offsets)
   const isoDateOnly = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (isoDateOnly) {
@@ -529,6 +537,255 @@ export function computeHourlySeries(
     hourlySales,
     cumulativeSales,
     activeDateLabel: dayFilter === 'ALL' ? 'Tous les jours' : dayFilter,
+  };
+}
+
+export interface ReconciliationDaySummary {
+  dateKey: string;
+  revenue: number;
+  cb: number;
+  cash: number;
+  rowCount: number;
+}
+
+export interface ReconciliationProductDiff {
+  marketName: string;
+  productName: string;
+  marketUnitsCB: number;
+  marketUnitsCash: number;
+  marketRevenue: number;
+  journalUnitsCB: number;
+  journalUnitsCash: number;
+  journalRevenue: number;
+  unitDiff: number;
+  revenueDiff: number;
+  missingInMarket: boolean;
+}
+
+export interface SuspectedDuplicatePair {
+  product: string;
+  market: string;
+  paymentMode: PaymentMode;
+  amount: number;
+  firstTimestamp: string;
+  secondTimestamp: string;
+  deltaMs: number;
+}
+
+export interface JournalReconciliationResult {
+  marketTotalRevenue: number;
+  marketTotalUnits: number;
+  journalTotalRevenue: number;
+  journalTotalUnits: number;
+  journalRowCount: number;
+  revenueDiff: number;
+  dailyTotals: ReconciliationDaySummary[];
+  unparsedDateCount: number;
+  productDiscrepancies: ReconciliationProductDiff[];
+  suspectedDuplicates: SuspectedDuplicatePair[];
+}
+
+export function computeJournalVsMarketReconciliation(
+  entries: JournalEntry[],
+  referenceProducts: Product[],
+  marketFilter: string,
+  marketsList?: Array<{title: string; products: Product[]}>,
+): JournalReconciliationResult {
+  const normalizedMarket = marketFilter.trim();
+
+  const scopedMarkets: Array<{title: string; products: Product[]}> =
+    marketsList && marketsList.length > 0
+      ? normalizedMarket === 'ALL'
+        ? marketsList
+        : marketsList.filter((m) => m.title.trim() === normalizedMarket)
+      : [{title: normalizedMarket === 'ALL' ? '' : normalizedMarket, products: referenceProducts}];
+
+  const flatProducts = scopedMarkets.flatMap((m) => m.products);
+  const marketKpis = computeMarketKpis(flatProducts);
+
+  const journalAllReport = computeDailyKpisFromJournal(
+    entries,
+    flatProducts,
+    normalizedMarket,
+    'ALL',
+    marketsList,
+  );
+
+  // Per-day breakdown + unparsed count
+  const dayMap = new Map<string, ReconciliationDaySummary>();
+  let unparsedDateCount = 0;
+
+  for (const entry of journalAllReport.filteredEntries) {
+    const dt = parseJournalDate(entry.timestamp);
+    if (!dt) {
+      unparsedDateCount += 1;
+      continue;
+    }
+    const key = toLocalDateKey(dt);
+    const current = dayMap.get(key) ?? {
+      dateKey: key,
+      revenue: 0,
+      cb: 0,
+      cash: 0,
+      rowCount: 0,
+    };
+    current.rowCount += 1;
+    if (entry.paymentMode === 'CB') {
+      current.cb = roundCurrency(current.cb + entry.amount);
+    } else {
+      current.cash = roundCurrency(current.cash + entry.amount);
+    }
+    current.revenue = roundCurrency(current.cb + current.cash);
+    dayMap.set(key, current);
+  }
+
+  const dailyTotals = [...dayMap.values()].sort((a, b) =>
+    b.dateKey.localeCompare(a.dateKey),
+  );
+
+  // Per-product comparison (Market Tab vs Journal_Ventes)
+  const productComparisonMap = new Map<string, ReconciliationProductDiff>();
+  const getKey = (mTitle: string, pName: string) =>
+    `${mTitle.trim()}:::${pName.trim()}`;
+
+  for (const m of scopedMarkets) {
+    for (const p of m.products) {
+      const key = getKey(m.title, p.name);
+      const existing = productComparisonMap.get(key);
+      const rev = roundCurrency((p.salesCB + p.salesCash) * p.salePrice);
+      if (existing) {
+        existing.marketUnitsCB += p.salesCB;
+        existing.marketUnitsCash += p.salesCash;
+        existing.marketRevenue = roundCurrency(existing.marketRevenue + rev);
+      } else {
+        productComparisonMap.set(key, {
+          marketName: m.title.trim(),
+          productName: p.name.trim(),
+          marketUnitsCB: p.salesCB,
+          marketUnitsCash: p.salesCash,
+          marketRevenue: rev,
+          journalUnitsCB: 0,
+          journalUnitsCash: 0,
+          journalRevenue: 0,
+          unitDiff: 0,
+          revenueDiff: 0,
+          missingInMarket: false,
+        });
+      }
+    }
+  }
+
+  // Also index by product name alone if scoped to 1 market or missing market title
+  const productLookupByKey = new Map<string, Product>();
+  const productLookupByName = new Map<string, Product>();
+  for (const m of scopedMarkets) {
+    for (const p of m.products) {
+      productLookupByKey.set(getKey(m.title, p.name), p);
+      if (!productLookupByName.has(p.name.trim())) {
+        productLookupByName.set(p.name.trim(), p);
+      }
+    }
+  }
+
+  for (const entry of journalAllReport.filteredEntries) {
+    const eMarket = entry.market.trim();
+    const eProduct = entry.product.trim();
+    const key = getKey(eMarket, eProduct);
+    const matchedProd =
+      productLookupByKey.get(key) ?? productLookupByName.get(eProduct);
+
+    let unitsDelta = 0;
+    if (entry.amount !== 0) {
+      if (matchedProd && matchedProd.salePrice > 0) {
+        unitsDelta = Math.round(entry.amount / matchedProd.salePrice);
+        if (unitsDelta === 0) unitsDelta = entry.amount > 0 ? 1 : -1;
+      } else {
+        unitsDelta = entry.amount > 0 ? 1 : -1;
+      }
+    }
+
+    let row = productComparisonMap.get(key);
+    if (!row && normalizedMarket !== 'ALL') {
+      row = productComparisonMap.get(getKey(normalizedMarket, eProduct));
+    }
+    if (!row) {
+      row = {
+        marketName: eMarket,
+        productName: eProduct,
+        marketUnitsCB: 0,
+        marketUnitsCash: 0,
+        marketRevenue: 0,
+        journalUnitsCB: 0,
+        journalUnitsCash: 0,
+        journalRevenue: 0,
+        unitDiff: 0,
+        revenueDiff: 0,
+        missingInMarket: true,
+      };
+      productComparisonMap.set(key, row);
+    }
+
+    if (entry.paymentMode === 'CB') {
+      row.journalUnitsCB += unitsDelta;
+    } else {
+      row.journalUnitsCash += unitsDelta;
+    }
+    row.journalRevenue = roundCurrency(row.journalRevenue + entry.amount);
+  }
+
+  const productDiscrepancies: ReconciliationProductDiff[] = [];
+  for (const item of productComparisonMap.values()) {
+    item.unitDiff =
+      item.journalUnitsCB +
+      item.journalUnitsCash -
+      (item.marketUnitsCB + item.marketUnitsCash);
+    item.revenueDiff = roundCurrency(item.journalRevenue - item.marketRevenue);
+    if (Math.abs(item.revenueDiff) >= 0.01 || item.unitDiff !== 0) {
+      productDiscrepancies.push(item);
+    }
+  }
+  productDiscrepancies.sort(
+    (a, b) => Math.abs(b.revenueDiff) - Math.abs(a.revenueDiff),
+  );
+
+  // Detect suspected rapid duplicate entries (same market+product+mode+positive amount within <= 2s)
+  const datedEntries = journalAllReport.filteredEntries
+    .map((e) => ({entry: e, ms: parseJournalDate(e.timestamp)?.getTime() ?? null}))
+    .filter((item): item is {entry: JournalEntry; ms: number} => item.ms !== null && item.entry.amount > 0)
+    .sort((a, b) => a.ms - b.ms);
+
+  const suspectedDuplicates: SuspectedDuplicatePair[] = [];
+  const lastSeenBySignature = new Map<string, {ms: number; timestamp: string}>();
+  for (const {entry, ms} of datedEntries) {
+    const sig = `${entry.market.trim()}:::${entry.product.trim()}:::${entry.paymentMode}:::${entry.amount}`;
+    const prev = lastSeenBySignature.get(sig);
+    if (prev && ms - prev.ms <= 2000) {
+      suspectedDuplicates.push({
+        product: entry.product.trim(),
+        market: entry.market.trim(),
+        paymentMode: entry.paymentMode,
+        amount: entry.amount,
+        firstTimestamp: prev.timestamp,
+        secondTimestamp: entry.timestamp,
+        deltaMs: ms - prev.ms,
+      });
+    }
+    lastSeenBySignature.set(sig, {ms, timestamp: entry.timestamp});
+  }
+
+  return {
+    marketTotalRevenue: marketKpis.totalRevenue,
+    marketTotalUnits: marketKpis.totalUnits,
+    journalTotalRevenue: journalAllReport.kpis.totalRevenue,
+    journalTotalUnits: journalAllReport.kpis.totalUnits,
+    journalRowCount: journalAllReport.filteredEntries.length,
+    revenueDiff: roundCurrency(
+      journalAllReport.kpis.totalRevenue - marketKpis.totalRevenue,
+    ),
+    dailyTotals,
+    unparsedDateCount,
+    productDiscrepancies,
+    suspectedDuplicates,
   };
 }
 

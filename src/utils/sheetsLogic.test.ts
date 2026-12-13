@@ -5,6 +5,7 @@ import {
   buildProductRowValues,
   computeDailyKpisFromJournal,
   computeHourlySeries,
+  computeJournalVsMarketReconciliation,
   computeMarketKpis,
   extractSpreadsheetId,
   getAvailableJournalDates,
@@ -315,4 +316,68 @@ test('computeDailyKpisFromJournal isolates same-named products across markets an
   assert.equal(nordHourly.cumulativeSales[nordHourly.labels.indexOf('15h')], 0);
   assert.equal(nordHourly.cumulativeSales[nordHourly.labels.indexOf('16h')], 10);
 });
+
+test('computeJournalVsMarketReconciliation detects discrepancies, daily sums, duplicates, and serial strings', () => {
+  const serialAsStr = String((Date.UTC(2026, 11, 12, 16, 0, 0) / 86400000) + 25569);
+  const parsedStrSerial = parseJournalDate(serialAsStr);
+  assert.ok(parsedStrSerial);
+  assert.equal(toLocalDateKey(parsedStrSerial), '2026-12-12');
+
+  const marketsList = [
+    {
+      title: 'Marché Noël',
+      products: [
+        {
+          id: 'p1',
+          rowIndex: 2,
+          name: 'Vin chaud',
+          purchasePrice: 1,
+          salePrice: 4,
+          salesCB: 2,
+          salesCash: 0,
+        },
+        {
+          id: 'p2',
+          rowIndex: 3,
+          name: 'Bougie',
+          purchasePrice: 3,
+          salePrice: 10,
+          salesCB: 1,
+          salesCash: 0,
+        },
+      ],
+    },
+  ];
+
+  const entries: JournalEntry[] = [
+    // Saturday: 2 Vin chaud (1s apart => duplicate suspected!) + 1 Bougie = 18
+    {id: '1', timestamp: '2026-12-12T10:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '2', timestamp: '2026-12-12T10:00:01.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '3', timestamp: '2026-12-12T11:00:00.000Z', market: 'Marché Noël', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+    // Sunday: 1 extra Vin chaud = 4
+    {id: '4', timestamp: '2026-12-13T11:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+  ];
+
+  const recon = computeJournalVsMarketReconciliation(
+    entries,
+    marketsList[0].products,
+    'Marché Noël',
+    marketsList,
+  );
+  assert.equal(recon.marketTotalRevenue, 18); // 2*4 + 1*10
+  assert.equal(recon.journalTotalRevenue, 22); // 18 + 4
+  assert.equal(recon.revenueDiff, 4);
+  assert.equal(recon.dailyTotals.length, 2);
+  assert.equal(recon.dailyTotals[0].dateKey, '2026-12-13');
+  assert.equal(recon.dailyTotals[0].revenue, 4);
+  assert.equal(recon.dailyTotals[1].dateKey, '2026-12-12');
+  assert.equal(recon.dailyTotals[1].revenue, 18);
+  assert.equal(recon.productDiscrepancies.length, 1);
+  assert.equal(recon.productDiscrepancies[0].productName, 'Vin chaud');
+  assert.equal(recon.productDiscrepancies[0].unitDiff, 1);
+  assert.equal(recon.productDiscrepancies[0].revenueDiff, 4);
+  assert.equal(recon.suspectedDuplicates.length, 1);
+  assert.equal(recon.suspectedDuplicates[0].product, 'Vin chaud');
+});
+
 

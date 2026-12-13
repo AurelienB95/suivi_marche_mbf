@@ -18,12 +18,19 @@ export type SheetsErrorCode =
 export class SheetsApiError extends Error {
   readonly status: number;
   readonly code: SheetsErrorCode;
+  readonly sheetUpdated?: boolean;
 
-  constructor(status: number, code: SheetsErrorCode, message: string) {
+  constructor(
+    status: number,
+    code: SheetsErrorCode,
+    message: string,
+    sheetUpdated = false,
+  ) {
     super(message);
     this.name = 'SheetsApiError';
     this.status = status;
     this.code = code;
+    this.sheetUpdated = sheetUpdated;
   }
 }
 
@@ -481,35 +488,45 @@ export async function updateSaleAndLogInSheet(
   paymentMode: PaymentMode,
   timestamp: string,
   accessToken: string,
+  options?: {skipCounterWrite?: boolean},
 ): Promise<void> {
   return enqueueSheetWrite(spreadsheetId, async () => {
-    // 1. Update CB and Espèces counters on the market tab
-    await sheetsFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        `${quoteSheetName(marketTitle)}!D${rowIndex}:E${rowIndex}`,
-      )}?valueInputOption=USER_ENTERED`,
-      accessToken,
-      {
-        method: 'PUT',
-        body: JSON.stringify({
-          values: [[newCB, newCash]],
-        }),
-      },
-    );
+    // 1. Update CB and Espèces counters on the market tab (unless already written)
+    if (!options?.skipCounterWrite) {
+      await sheetsFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+          `${quoteSheetName(marketTitle)}!D${rowIndex}:E${rowIndex}`,
+        )}?valueInputOption=USER_ENTERED`,
+        accessToken,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            values: [[newCB, newCash]],
+          }),
+        },
+      );
+    }
 
     // 2. Append verbatim ISO timestamp and numeric amount to Journal_Ventes
-    await sheetsFetch(
-      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-        `${quoteSheetName(JOURNAL_SHEET_NAME)}!A:E`,
-      )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
-      accessToken,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          values: [[timestamp, marketTitle, productName, amountDelta, paymentMode]],
-        }),
-      },
-    );
+    try {
+      await sheetsFetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+          `${quoteSheetName(JOURNAL_SHEET_NAME)}!A:E`,
+        )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+        accessToken,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            values: [[timestamp, marketTitle, productName, amountDelta, paymentMode]],
+          }),
+        },
+      );
+    } catch (err) {
+      if (err instanceof SheetsApiError) {
+        throw new SheetsApiError(err.status, err.code, err.message, true);
+      }
+      throw err;
+    }
   });
 }
 

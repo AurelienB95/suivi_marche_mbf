@@ -103,6 +103,10 @@ export default function App() {
   }, []);
 
   const [markets, setMarkets] = useState<MarketTab[]>(initialSnapshot.markets);
+  const marketsRef = useRef<MarketTab[]>(markets);
+  useEffect(() => {
+    marketsRef.current = markets;
+  }, [markets]);
   const [journal, setJournal] = useState<JournalEntry[]>(
     initialSnapshot.journal,
   );
@@ -277,14 +281,38 @@ export default function App() {
       isFlushingRef.current = true;
       setIsSyncing(true);
       setErrorMessage(null);
-      const remaining: OfflineOperation[] = [];
+      const succeededIds = new Set<string>();
+      const updatedOps = new Map<string, OfflineOperation>();
       let failed = false;
 
-      for (const op of queueSnapshot) {
-        if (failed) {
-          remaining.push(op);
-          continue;
+      // Read latest remote Sheet counters so queued SALE_ADJUSTMENT ops apply
+      // relative deltas (+1/-1) instead of overwriting newer counts backwards.
+      const remoteCounters = new Map<string, {cb: number; cash: number}>();
+      const hasSaleAdjustments = queueSnapshot.some(
+        (op) => op.type === 'SALE_ADJUSTMENT' && !op.sheetUpdated,
+      );
+      if (hasSaleAdjustments) {
+        try {
+          const remoteData = await fetchSpreadsheetData(
+            config.spreadsheetId,
+            token,
+          );
+          for (const m of remoteData.markets) {
+            for (const p of m.products) {
+              remoteCounters.set(`${m.title.trim()}:::${p.rowIndex}`, {
+                cb: p.salesCB,
+                cash: p.salesCash,
+              });
+            }
+          }
+        } catch (err) {
+          failed = true;
+          handleApiError(err);
         }
+      }
+
+      for (const op of queueSnapshot) {
+        if (failed) break;
         try {
           if (op.type === 'CREATE_MARKET') {
             await createMarketTabInSheet(
@@ -292,41 +320,90 @@ export default function App() {
               op.marketTitle,
               token,
             );
-          } else if (
-            op.type === 'ADD_PRODUCT' ||
-            op.type === 'EDIT_PRODUCT'
-          ) {
+          } else if (op.type === 'ADD_PRODUCT') {
             await writeProductRowInSheet(
               config.spreadsheetId,
               op.market,
               op.product,
               token,
             );
+            remoteCounters.set(
+              `${op.market.trim()}:::${op.product.rowIndex}`,
+              {cb: op.product.salesCB, cash: op.product.salesCash},
+            );
+          } else if (op.type === 'EDIT_PRODUCT') {
+            const counterKey = `${op.market.trim()}:::${op.product.rowIndex}`;
+            const liveCounters = remoteCounters.get(counterKey);
+            const productToWrite: Product = liveCounters
+              ? {
+                  ...op.product,
+                  salesCB: liveCounters.cb,
+                  salesCash: liveCounters.cash,
+                }
+              : op.product;
+            await writeProductRowInSheet(
+              config.spreadsheetId,
+              op.market,
+              productToWrite,
+              token,
+            );
           } else if (op.type === 'SALE_ADJUSTMENT') {
+            const counterKey = `${op.market.trim()}:::${op.rowIndex}`;
+            let targetCB = op.newCB;
+            let targetCash = op.newCash;
+
+            if (!op.sheetUpdated) {
+              const live = remoteCounters.get(counterKey);
+              const opDelta: 1 | -1 =
+                op.delta ?? (op.amountDelta >= 0 ? 1 : -1);
+              if (live) {
+                if (op.paymentMode === 'CB') {
+                  targetCB = Math.max(0, live.cb + opDelta);
+                  targetCash = live.cash;
+                } else {
+                  targetCB = live.cb;
+                  targetCash = Math.max(0, live.cash + opDelta);
+                }
+              }
+              remoteCounters.set(counterKey, {cb: targetCB, cash: targetCash});
+            }
+
             await updateSaleAndLogInSheet(
               config.spreadsheetId,
               op.market,
               op.productName,
               op.rowIndex,
-              op.newCB,
-              op.newCash,
+              targetCB,
+              targetCash,
               op.amountDelta,
               op.paymentMode,
               op.timestamp,
               token,
+              {skipCounterWrite: !!op.sheetUpdated},
             );
           }
+          succeededIds.add(op.id);
         } catch (err) {
           failed = true;
-          remaining.push(op);
+          if (
+            op.type === 'SALE_ADJUSTMENT' &&
+            err instanceof SheetsApiError &&
+            err.sheetUpdated
+          ) {
+            updatedOps.set(op.id, {...op, sheetUpdated: true});
+          }
           handleApiError(err);
         }
       }
 
-      setOfflineQueue(remaining);
+      setOfflineQueue((prev) =>
+        prev
+          .filter((op) => !succeededIds.has(op.id))
+          .map((op) => updatedOps.get(op.id) ?? op),
+      );
       isFlushingRef.current = false;
 
-      if (remaining.length === 0) {
+      if (!failed) {
         await syncFromSpreadsheet(config, token);
         showToast('Modifications envoyées vers Google Sheets.');
       } else {
@@ -508,31 +585,37 @@ export default function App() {
     mode: PaymentMode,
     delta: 1 | -1,
   ) => {
-    const result = applySaleDelta(product, mode, delta);
+    // Read latest counters synchronously from marketsRef so rapid double-taps
+    // never reuse stale counts and cause Sheet vs Journal_Ventes drift.
+    const latestProduct =
+      marketsRef.current
+        .find((m) => m.title === activeMarketTitle)
+        ?.products.find((p) => p.id === product.id) ?? product;
+
+    const result = applySaleDelta(latestProduct, mode, delta);
     if (!result) return;
 
     const timestamp = new Date().toISOString();
     const {updated, amountDelta} = result;
 
-    // Optimistic UI update + local journal entry
-    setMarkets((prev) =>
-      prev.map((m) =>
-        m.title === activeMarketTitle
-          ? {
-              ...m,
-              products: m.products.map((p) =>
-                p.id === product.id ? updated : p,
-              ),
-            }
-          : m,
-      ),
+    const nextMarkets = marketsRef.current.map((m) =>
+      m.title === activeMarketTitle
+        ? {
+            ...m,
+            products: m.products.map((p) =>
+              p.id === latestProduct.id ? updated : p,
+            ),
+          }
+        : m,
     );
+    marketsRef.current = nextMarkets;
+    setMarkets(nextMarkets);
 
     const newLog: JournalEntry = {
       id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timestamp,
       market: activeMarketTitle,
-      product: product.name,
+      product: latestProduct.name,
       amount: amountDelta,
       paymentMode: mode,
     };
@@ -542,27 +625,29 @@ export default function App() {
       return;
     }
 
-    const enqueueSale = () => {
+    const enqueueSale = (sheetUpdated = false) => {
       setOfflineQueue((prev) => [
         ...prev,
         {
           id: `op-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           type: 'SALE_ADJUSTMENT',
           market: activeMarketTitle,
-          productId: product.id,
-          productName: product.name,
-          rowIndex: product.rowIndex,
+          productId: latestProduct.id,
+          productName: latestProduct.name,
+          rowIndex: latestProduct.rowIndex,
+          delta,
           newCB: updated.salesCB,
           newCash: updated.salesCash,
           amountDelta,
           paymentMode: mode,
           timestamp,
+          sheetUpdated,
         },
       ]);
     };
 
     if (!accessToken || !navigator.onLine) {
-      enqueueSale();
+      enqueueSale(false);
       return;
     }
 
@@ -570,8 +655,8 @@ export default function App() {
       await updateSaleAndLogInSheet(
         sheetConfig.spreadsheetId,
         activeMarketTitle,
-        product.name,
-        product.rowIndex,
+        latestProduct.name,
+        latestProduct.rowIndex,
         updated.salesCB,
         updated.salesCash,
         amountDelta,
@@ -582,7 +667,7 @@ export default function App() {
     } catch (err) {
       const shouldQueue = handleApiError(err);
       if (shouldQueue || err instanceof SheetsApiError) {
-        enqueueSale();
+        enqueueSale(err instanceof SheetsApiError ? !!err.sheetUpdated : false);
       }
     }
   };
@@ -684,8 +769,12 @@ export default function App() {
     }
 
     if (productModalState.mode === 'edit' && productModalState.product) {
+      const latestMatch = currentMarket.products.find(
+        (p) => p.id === productModalState.product?.id,
+      );
+      const baseProduct = latestMatch ?? productModalState.product;
       const updatedProduct: Product = {
-        ...productModalState.product,
+        ...baseProduct,
         name: values.name,
         salePrice: roundCurrency(values.salePrice),
         purchasePrice: roundCurrency(values.purchasePrice),

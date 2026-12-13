@@ -44,11 +44,13 @@ export type OfflineOperation =
       productId: string;
       productName: string;
       rowIndex: number;
+      delta?: 1 | -1;
       newCB: number;
       newCash: number;
       amountDelta: number;
       paymentMode: PaymentMode;
       timestamp: string;
+      sheetUpdated?: boolean;
     }
   | {
       id: string;
