@@ -795,6 +795,209 @@ export function computeJournalVsMarketReconciliation(
   };
 }
 
+function getGroupBucketKey(
+  market: string,
+  product: string,
+  paymentMode: PaymentMode,
+): string {
+  return `${market.trim()}:::${product.trim()}:::${paymentMode}`;
+}
+
+/**
+ * Reconciles Journal_Ventes entries so that per-(market, product, paymentMode)
+ * unit counts and revenue strictly match the Caisse (MarketTab product counters).
+ * Preserves existing timestamps where possible, prioritizing removal of rapid
+ * suspected duplicate entries (<= 2s apart) before trimming excess rows.
+ */
+export function reconcileJournalToMarkets(
+  entries: JournalEntry[],
+  markets: Array<{title: string; products: Product[]}>,
+  fallbackTimestamp = new Date().toISOString(),
+): JournalEntry[] {
+  // Index latest valid timestamp per market so newly added balancing entries land
+  // on an active day of that market if available.
+  const latestTimestampByMarket = new Map<string, string>();
+  const latestMsByMarket = new Map<string, number>();
+
+  for (const entry of entries) {
+    const dt = parseJournalDate(entry.timestamp);
+    if (!dt) continue;
+    const mKey = entry.market.trim();
+    const ms = dt.getTime();
+    const prevMs = latestMsByMarket.get(mKey) ?? -Infinity;
+    if (ms > prevMs) {
+      latestMsByMarket.set(mKey, ms);
+      latestTimestampByMarket.set(mKey, dt.toISOString());
+    }
+  }
+
+  // Group valid dated entries by (market, product, paymentMode)
+  const grouped = new Map<string, Array<{entry: JournalEntry; ms: number}>>();
+  for (const entry of entries) {
+    const dt = parseJournalDate(entry.timestamp);
+    if (!dt) continue;
+    const key = getGroupBucketKey(entry.market, entry.product, entry.paymentMode);
+    const list = grouped.get(key) ?? [];
+    list.push({
+      entry: {
+        ...entry,
+        timestamp: dt.toISOString(),
+        market: entry.market.trim(),
+        product: entry.product.trim(),
+      },
+      ms: dt.getTime(),
+    });
+    grouped.set(key, list);
+  }
+
+  const reconciled: JournalEntry[] = [];
+  let seq = 1;
+
+  for (const market of markets) {
+    const mTitle = market.title.trim();
+    const marketFallbackTs =
+      latestTimestampByMarket.get(mTitle) ?? fallbackTimestamp;
+
+    for (const product of market.products) {
+      const pName = product.name.trim();
+      const modes: Array<{mode: PaymentMode; targetUnits: number}> = [
+        {mode: 'CB', targetUnits: Math.max(0, Math.floor(product.salesCB))},
+        {mode: 'Espèces', targetUnits: Math.max(0, Math.floor(product.salesCash))},
+      ];
+
+      for (const {mode, targetUnits} of modes) {
+        const targetRevenue = roundCurrency(targetUnits * product.salePrice);
+        const key = getGroupBucketKey(mTitle, pName, mode);
+        const rawList = [...(grouped.get(key) ?? [])].sort((a, b) => a.ms - b.ms);
+
+        // Compute current units (estimate via salePrice if > 0)
+        const getEntryUnits = (amount: number): number => {
+          if (amount === 0) return 0;
+          if (product.salePrice > 0) {
+            const u = Math.round(amount / product.salePrice);
+            return u === 0 ? (amount > 0 ? 1 : -1) : u;
+          }
+          return amount > 0 ? 1 : -1;
+        };
+
+        let currentUnits = rawList.reduce(
+          (sum, item) => sum + getEntryUnits(item.entry.amount),
+          0,
+        );
+
+        // 1. If excess units exist, first remove suspected rapid duplicates (<= 2s apart)
+        const kept = new Array<boolean>(rawList.length).fill(true);
+        if (currentUnits > targetUnits) {
+          let prevPositiveMs: number | null = null;
+          let prevPositiveAmt: number | null = null;
+          for (let i = 0; i < rawList.length && currentUnits > targetUnits; i++) {
+            const item = rawList[i];
+            if (item.entry.amount <= 0) continue;
+            if (
+              prevPositiveMs !== null &&
+              prevPositiveAmt === item.entry.amount &&
+              item.ms - prevPositiveMs <= 2000
+            ) {
+              kept[i] = false;
+              currentUnits -= getEntryUnits(item.entry.amount);
+            } else {
+              prevPositiveMs = item.ms;
+              prevPositiveAmt = item.entry.amount;
+            }
+          }
+        }
+
+        // 2. If still excess units, remove earliest remaining positive entries
+        if (currentUnits > targetUnits) {
+          for (let i = 0; i < rawList.length && currentUnits > targetUnits; i++) {
+            if (!kept[i]) continue;
+            const item = rawList[i];
+            if (item.entry.amount > 0) {
+              kept[i] = false;
+              currentUnits -= getEntryUnits(item.entry.amount);
+            }
+          }
+        }
+
+        // Collect kept entries
+        const bucketEntries: JournalEntry[] = [];
+        for (let i = 0; i < rawList.length; i++) {
+          if (kept[i]) {
+            bucketEntries.push(rawList[i].entry);
+          }
+        }
+
+        // 3. If deficit units exist (e.g. manual increment on Sheet), add entries
+        if (currentUnits < targetUnits) {
+          const missingUnits = targetUnits - currentUnits;
+          for (let k = 0; k < missingUnits; k++) {
+            bucketEntries.push({
+              id: `aligned-${seq++}`,
+              timestamp: marketFallbackTs,
+              market: mTitle,
+              product: pName,
+              amount: roundCurrency(product.salePrice),
+              paymentMode: mode,
+            });
+          }
+        }
+
+        // 4. Balance any residual currency difference (e.g. historical price edit)
+        const currentRevenue = roundCurrency(
+          bucketEntries.reduce((sum, e) => sum + e.amount, 0),
+        );
+        const residual = roundCurrency(targetRevenue - currentRevenue);
+        if (Math.abs(residual) >= 0.01) {
+          if (bucketEntries.length > 0 && targetUnits > 0) {
+            // Adjust the most recent positive entry cleanly when possible
+            let adjusted = false;
+            for (let i = bucketEntries.length - 1; i >= 0; i--) {
+              if (bucketEntries[i].amount + residual >= 0) {
+                bucketEntries[i] = {
+                  ...bucketEntries[i],
+                  amount: roundCurrency(bucketEntries[i].amount + residual),
+                };
+                adjusted = true;
+                break;
+              }
+            }
+            if (!adjusted) {
+              bucketEntries.push({
+                id: `aligned-${seq++}`,
+                timestamp: marketFallbackTs,
+                market: mTitle,
+                product: pName,
+                amount: residual,
+                paymentMode: mode,
+              });
+            }
+          } else if (targetUnits === 0) {
+            // Product has 0 sales in Caisse: drop all residual entries for this mode
+            bucketEntries.length = 0;
+          } else {
+            bucketEntries.push({
+              id: `aligned-${seq++}`,
+              timestamp: marketFallbackTs,
+              market: mTitle,
+              product: pName,
+              amount: residual,
+              paymentMode: mode,
+            });
+          }
+        }
+
+        reconciled.push(...bucketEntries);
+      }
+    }
+  }
+
+  return reconciled.sort((a, b) => {
+    const ta = parseJournalDate(a.timestamp)?.getTime() ?? 0;
+    const tb = parseJournalDate(b.timestamp)?.getTime() ?? 0;
+    return ta - tb;
+  });
+}
+
 export function formatEuro(amount: number): string {
   return new Intl.NumberFormat('fr-FR', {
     style: 'currency',

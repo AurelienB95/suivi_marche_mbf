@@ -530,6 +530,47 @@ export async function updateSaleAndLogInSheet(
   });
 }
 
+export async function replaceJournalRowsInSheet(
+  spreadsheetId: string,
+  entries: JournalEntry[],
+  accessToken: string,
+): Promise<void> {
+  return enqueueSheetWrite(spreadsheetId, async () => {
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${quoteSheetName(JOURNAL_SHEET_NAME)}!A2:E`,
+      )}:clear`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      },
+    );
+
+    const values: (string | number)[][] = [
+      [...JOURNAL_HEADERS],
+      ...entries.map((entry) => [
+        entry.timestamp,
+        entry.market,
+        entry.product,
+        entry.amount,
+        entry.paymentMode,
+      ]),
+    ];
+
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${quoteSheetName(JOURNAL_SHEET_NAME)}!A1:E${values.length}`,
+      )}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({values}),
+      },
+    );
+  });
+}
+
 interface GooglePickerGlobal {
   load: (api: string, callback: () => void) => void;
 }

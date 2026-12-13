@@ -21,6 +21,7 @@ import type {
 } from './types/pos';
 import {
   applySaleDelta,
+  reconcileJournalToMarkets,
   roundCurrency,
 } from './utils/sheetsLogic';
 import {
@@ -47,6 +48,7 @@ import {
   fetchSpreadsheetData,
   initializeMarketHeadersInSheet,
   openGoogleSheetPicker,
+  replaceJournalRowsInSheet,
   SheetsApiError,
   updateSaleAndLogInSheet,
   writeProductRowInSheet,
@@ -844,6 +846,44 @@ export default function App() {
     });
   };
 
+  const handleAlignJournalToCaisse = () => {
+    setConfirmDialog({
+      title: 'Aligner le journal des ventes sur la Caisse ?',
+      description:
+        'Les chiffres de la Caisse restent intacts. Cette action nettoie les doublons et ajuste Journal_Ventes sur votre Google Sheet en conservant les dates des ventes pour que la somme des jours corresponde exactement à la Caisse.',
+      confirmLabel: 'Aligner sur la Caisse',
+      action: async () => {
+        const aligned = reconcileJournalToMarkets(journal, markets);
+        if (!sheetConfig) {
+          setJournal(aligned);
+          showToast('Historique aligné sur la Caisse.');
+          return;
+        }
+        setIsSyncing(true);
+        try {
+          let token = accessToken;
+          if (!token) {
+            const res = await googleSignIn();
+            setUser(res.user);
+            setAccessToken(res.accessToken);
+            token = res.accessToken;
+          }
+          await replaceJournalRowsInSheet(
+            sheetConfig.spreadsheetId,
+            aligned,
+            token,
+          );
+          await syncFromSpreadsheet(sheetConfig, token);
+          showToast('Journal_Ventes aligné sur la Caisse.');
+        } catch (err) {
+          handleApiError(err);
+        } finally {
+          setIsSyncing(false);
+        }
+      },
+    });
+  };
+
   const handleDisconnectSheet = () => {
     setConfirmDialog({
       title: 'Dissocier le Google Sheet ?',
@@ -971,6 +1011,8 @@ export default function App() {
             activeMarketTitle={activeMarketTitle}
             journal={journal}
             theme={theme}
+            isSyncing={isSyncing}
+            onAlignJournalToCaisse={handleAlignJournalToCaisse}
           />
         )}
 

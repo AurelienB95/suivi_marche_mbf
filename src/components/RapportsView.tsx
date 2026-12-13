@@ -20,11 +20,13 @@ import {
   computeDailyKpisFromJournal,
   computeHourlySeries,
   computeJournalVsMarketReconciliation,
+  computeMarketKpis,
   formatEuro,
   getAvailableJournalDates,
   parseJournalDate,
   roundCurrency,
   toLocalDateKey,
+  type DailyProductBreakdown,
 } from '../utils/sheetsLogic';
 
 ChartJS.register(
@@ -44,6 +46,8 @@ interface RapportsViewProps {
   activeMarketTitle: string;
   journal: JournalEntry[];
   theme: ThemeMode;
+  isSyncing?: boolean;
+  onAlignJournalToCaisse?: () => void;
 }
 
 function formatFrenchDayOption(dateKey: string, todayKey: string): string {
@@ -64,6 +68,8 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
   activeMarketTitle,
   journal,
   theme,
+  isSyncing = false,
+  onAlignJournalToCaisse,
 }) => {
   const [scope, setScope] = useState<string>(activeMarketTitle || 'ALL');
   const [dayFilter, setDayFilter] = useState<string>('ALL');
@@ -100,6 +106,38 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     );
   }, [markets, effectiveScope]);
 
+  const caisseKpis = useMemo(
+    () => computeMarketKpis(scopedProducts),
+    [scopedProducts],
+  );
+
+  const caisseProductBreakdown = useMemo<DailyProductBreakdown[]>(() => {
+    const map = new Map<string, DailyProductBreakdown>();
+    for (const p of scopedProducts) {
+      const units = p.salesCB + p.salesCash;
+      if (units === 0) continue;
+      const rev = roundCurrency(units * p.salePrice);
+      const margin = roundCurrency(rev - units * p.purchasePrice);
+      const key = p.name.trim();
+      const existing = map.get(key);
+      if (existing) {
+        existing.unitsCB += p.salesCB;
+        existing.unitsCash += p.salesCash;
+        existing.revenue = roundCurrency(existing.revenue + rev);
+        existing.margin = roundCurrency(existing.margin + margin);
+      } else {
+        map.set(key, {
+          productName: key,
+          unitsCB: p.salesCB,
+          unitsCash: p.salesCash,
+          revenue: rev,
+          margin,
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => b.revenue - a.revenue);
+  }, [scopedProducts]);
+
   const dailyReport = useMemo(
     () =>
       computeDailyKpisFromJournal(
@@ -112,9 +150,12 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     [journal, scopedProducts, effectiveScope, effectiveDay, markets],
   );
 
-  // Single source of truth: Journal_Ventes for both "Tout le marché" and each day,
-  // guaranteeing that summing every day always equals "Tout le marché".
-  const kpis = dailyReport.kpis;
+  // La Caisse est la référence pour « Tout le marché » ; chaque journée lit Journal_Ventes.
+  const kpis = effectiveDay === 'ALL' ? caisseKpis : dailyReport.kpis;
+  const displayedBreakdown =
+    effectiveDay === 'ALL'
+      ? caisseProductBreakdown
+      : dailyReport.productBreakdown;
 
   const hourly = useMemo(
     () => computeHourlySeries(journal, effectiveScope, effectiveDay),
@@ -315,7 +356,7 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {effectiveDay === 'ALL'
-              ? 'Vue globale du marché — somme exacte de tous les jours (source : Journal_Ventes)'
+              ? 'Vue globale du marché — alignée sur la Caisse'
               : `Bilan du ${formatFrenchDayOption(effectiveDay, todayKey)} (source : Journal_Ventes)`}
           </p>
         </div>
@@ -448,27 +489,40 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
               aria-hidden="true"
             />
             <div className="min-w-0 flex-1 space-y-3">
-              <div>
-                <h3 className="text-sm font-bold text-amber-950 dark:text-amber-100">
-                  Note de cohérence : Onglet Marché vs Journal des ventes
-                </h3>
-                <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90">
-                  Tous les rapports ci-dessous (<strong>Tout le marché</strong> et chaque jour) sont désormais calculés depuis la même source{' '}
-                  <code className="font-mono-tabular">Journal_Ventes</code> (
-                  <span className="font-mono-tabular font-semibold">
-                    {formatEuro(reconciliation.journalTotalRevenue)}
-                  </span>
-                  ). Les compteurs de l’onglet produit affichent{' '}
-                  <span className="font-mono-tabular font-semibold">
-                    {formatEuro(reconciliation.marketTotalRevenue)}
-                  </span>{' '}
-                  (écart :{' '}
-                  <span className="font-mono-tabular font-bold">
-                    {reconciliation.revenueDiff > 0 ? '+' : ''}
-                    {formatEuro(reconciliation.revenueDiff)}
-                  </span>
-                  ).
-                </p>
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-950 dark:text-amber-100">
+                    Écart détecté entre la Caisse et l'historique par jour
+                  </h3>
+                  <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90">
+                    Votre <strong>Caisse</strong> totalise{' '}
+                    <span className="font-mono-tabular font-bold">
+                      {formatEuro(reconciliation.marketTotalRevenue)}
+                    </span>
+                    , alors que les lignes de{' '}
+                    <code className="font-mono-tabular">Journal_Ventes</code> totalisent{' '}
+                    <span className="font-mono-tabular font-semibold">
+                      {formatEuro(reconciliation.journalTotalRevenue)}
+                    </span>{' '}
+                    (écart :{' '}
+                    <span className="font-mono-tabular font-bold">
+                      {reconciliation.revenueDiff > 0 ? '+' : ''}
+                      {formatEuro(reconciliation.revenueDiff)}
+                    </span>
+                    ). Alignez le journal pour que la somme des jours retrouve exactement votre Caisse.
+                  </p>
+                </div>
+
+                {onAlignJournalToCaisse && (
+                  <button
+                    type="button"
+                    onClick={onAlignJournalToCaisse}
+                    disabled={isSyncing}
+                    className="min-h-[40px] shrink-0 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Aligner le journal sur la Caisse
+                  </button>
+                )}
               </div>
 
               {reconciliation.dailyTotals.length > 0 && (
@@ -601,14 +655,14 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
         </div>
       </div>
 
-      {/* Product breakdown (consistent across ALL and single-day views) */}
+      {/* Product breakdown (Caisse for ALL, Journal_Ventes for single day) */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
         <h3 className="text-base font-bold text-slate-900 dark:text-white">
           {effectiveDay === 'ALL'
-            ? 'Ventes par produit (tout le marché)'
+            ? 'Ventes par produit (tout le marché — Caisse)'
             : 'Ventes par produit sur la journée'}
         </h3>
-        {dailyReport.productBreakdown.length === 0 ? (
+        {displayedBreakdown.length === 0 ? (
           <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
             Aucune vente enregistrée pour cette période.
           </p>
@@ -625,7 +679,7 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {dailyReport.productBreakdown.map((item) => (
+                {displayedBreakdown.map((item) => (
                   <tr key={item.productName}>
                     <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-white">
                       {item.productName}
@@ -651,16 +705,16 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
                     {effectiveDay === 'ALL' ? 'Total du marché' : 'Total du jour'}
                   </td>
                   <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-blue-700 dark:text-blue-400">
-                    {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCB, 0)}
+                    {displayedBreakdown.reduce((s, i) => s + i.unitsCB, 0)}
                   </td>
                   <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-emerald-700 dark:text-emerald-400">
-                    {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCash, 0)}
+                    {displayedBreakdown.reduce((s, i) => s + i.unitsCash, 0)}
                   </td>
                   <td className="py-2.5 pr-3 text-right font-mono-tabular">
-                    {formatEuro(dailyReport.kpis.totalRevenue)}
+                    {formatEuro(kpis.totalRevenue)}
                   </td>
                   <td className="py-2.5 text-right font-mono-tabular text-xs">
-                    {formatEuro(dailyReport.kpis.totalMargin)}
+                    {formatEuro(kpis.totalMargin)}
                   </td>
                 </tr>
               </tfoot>

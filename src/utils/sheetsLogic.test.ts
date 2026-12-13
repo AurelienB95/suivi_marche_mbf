@@ -14,6 +14,7 @@ import {
   parseJournalDate,
   parseJournalRows,
   parseMarketSheetRows,
+  reconcileJournalToMarkets,
   REQUIRED_MARKET_HEADERS,
   toLocalDateKey,
 } from './sheetsLogic';
@@ -420,6 +421,58 @@ test('Tout le marché from Journal_Ventes strictly equals the sum of all individ
   assert.equal(allReport.kpis.totalUnits, sumUnits);
   assert.equal(allReport.kpis.totalRevenue, 24);
 });
+
+test('reconcileJournalToMarkets aligns Journal_Ventes strictly to Caisse so Samedi + Dimanche === Caisse', () => {
+  const markets = [
+    {
+      title: 'Marché Noël',
+      products: [
+        {id: 'p1', rowIndex: 2, name: 'Vin chaud', purchasePrice: 1, salePrice: 4, salesCB: 2, salesCash: 1},
+        {id: 'p2', rowIndex: 3, name: 'Bougie', purchasePrice: 3, salePrice: 10, salesCB: 2, salesCash: 0},
+      ],
+    },
+  ];
+
+  // Caisse total = 3*4 + 2*10 = 32€ (CB: 2*4 + 2*10 = 28€, Espèces: 4€)
+  // Journal has:
+  // - Saturday: duplicate Vin chaud CB (+4€ at 10:00:00 and +4€ at 10:00:01) + 1 Vin chaud CB (+4€ at 11:00) + 1 Vin chaud Cash (+4€ at 12:00) + 1 Bougie CB (+10€ at 14:00)
+  // - Sunday: only 0 Bougie (1 missing CB in Journal, added manually on Caisse!)
+  const dirtyEntries: JournalEntry[] = [
+    {id: '1', timestamp: '2026-12-12T10:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '2', timestamp: '2026-12-12T10:00:01.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '3', timestamp: '2026-12-12T11:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '4', timestamp: '2026-12-12T12:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'Espèces'},
+    {id: '5', timestamp: '2026-12-12T14:00:00.000Z', market: 'Marché Noël', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+    {id: '6', timestamp: '2026-12-13T15:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 0, paymentMode: 'CB'},
+  ];
+
+  const aligned = reconcileJournalToMarkets(
+    dirtyEntries,
+    markets,
+    '2026-12-13T16:00:00.000Z',
+  );
+
+  const caisseKpis = computeMarketKpis(markets[0].products);
+  const reconAfter = computeJournalVsMarketReconciliation(
+    aligned,
+    markets[0].products,
+    'Marché Noël',
+    markets,
+  );
+
+  assert.equal(reconAfter.revenueDiff, 0);
+  assert.equal(reconAfter.productDiscrepancies.length, 0);
+  assert.equal(reconAfter.journalTotalRevenue, caisseKpis.totalRevenue);
+
+  const dates = getAvailableJournalDates(aligned, 'Marché Noël');
+  const summedDaysRev = dates.reduce(
+    (sum, d) =>
+      sum + computeDailyKpisFromJournal(aligned, markets[0].products, 'Marché Noël', d, markets).kpis.totalRevenue,
+    0,
+  );
+  assert.equal(summedDaysRev, caisseKpis.totalRevenue);
+});
+
 
 
 
