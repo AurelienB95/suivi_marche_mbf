@@ -14,6 +14,7 @@ import {
   parseJournalRows,
   parseMarketSheetRows,
   REQUIRED_MARKET_HEADERS,
+  toLocalDateKey,
 } from './sheetsLogic';
 import type {JournalEntry, Product} from '../types/pos';
 
@@ -207,3 +208,111 @@ test('getAvailableJournalDates, computeDailyKpisFromJournal, and computeHourlySe
   assert.equal(hourlyAllM1.hourlySales[hourlyAllM1.labels.indexOf('14h')], 4);
   assert.equal(hourlyAllM1.cumulativeSales[hourlyAllM1.labels.length - 1], 20);
 });
+
+test('parseJournalDate preserves local calendar day for serial dates near midnight and French single-digit dates', () => {
+  // 2026-12-06 23:30:00 in Google Sheets serial epoch (1899-12-30 + days)
+  const dec6UtcMs = Date.UTC(2026, 11, 6, 23, 30, 0);
+  const serial2330 = dec6UtcMs / 86400000 + 25569;
+  const parsed2330 = parseJournalDate(serial2330);
+  assert.ok(parsed2330);
+  assert.equal(toLocalDateKey(parsed2330), '2026-12-06');
+  assert.equal(parsed2330.getHours(), 23);
+  assert.equal(parsed2330.getMinutes(), 30);
+
+  // 2026-12-07 00:30:00 serial date must stay 2026-12-07
+  const dec7UtcMs = Date.UTC(2026, 11, 7, 0, 30, 0);
+  const serial0030 = dec7UtcMs / 86400000 + 25569;
+  const parsed0030 = parseJournalDate(serial0030);
+  assert.ok(parsed0030);
+  assert.equal(toLocalDateKey(parsed0030), '2026-12-07');
+  assert.equal(parsed0030.getHours(), 0);
+
+  // Date-only YYYY-MM-DD must never shift backwards in negative UTC offsets
+  const dateOnly = parseJournalDate('2026-12-06');
+  assert.ok(dateOnly);
+  assert.equal(toLocalDateKey(dateOnly), '2026-12-06');
+
+  // Single-digit French day/month must parse as Dec 6, NOT June 12
+  const frSingleDigit = parseJournalDate('6/12/2026 à 14h05');
+  assert.ok(frSingleDigit);
+  assert.equal(toLocalDateKey(frSingleDigit), '2026-12-06');
+  assert.equal(frSingleDigit.getHours(), 14);
+  assert.equal(frSingleDigit.getMinutes(), 5);
+});
+
+test('parseJournalRows does not drop row 0 data without header or 4-column rows', () => {
+  const rowsWithoutHeader = parseJournalRows([
+    ['2026-12-06T11:00:00.000Z', 'Marché A', 'Vin chaud', '4,50'],
+    ['2026-12-06T11:15:00.000Z', 'Marché A', 'Bougie', '10,00', 'CB'],
+  ]);
+  assert.equal(rowsWithoutHeader.length, 2);
+  assert.equal(rowsWithoutHeader[0].product, 'Vin chaud');
+  assert.equal(rowsWithoutHeader[0].amount, 4.5);
+  assert.equal(rowsWithoutHeader[0].paymentMode, 'Espèces');
+  assert.equal(rowsWithoutHeader[1].paymentMode, 'CB');
+});
+
+test('computeDailyKpisFromJournal isolates same-named products across markets and computeHourlySeries handles cancellations accurately', () => {
+  const mkLocal = (day: number, h: number) =>
+    new Date(2026, 11, day, h, 10, 0, 0).toISOString();
+
+  const marketsList = [
+    {
+      title: 'Marché Nord',
+      products: [
+        {
+          id: 'n1',
+          rowIndex: 2,
+          name: 'Bougie',
+          purchasePrice: 2,
+          salePrice: 10,
+          salesCB: 1,
+          salesCash: 0,
+        },
+      ],
+    },
+    {
+      title: 'Marché Sud',
+      products: [
+        {
+          id: 's1',
+          rowIndex: 2,
+          name: 'Bougie',
+          purchasePrice: 6,
+          salePrice: 15,
+          salesCB: 1,
+          salesCash: 0,
+        },
+      ],
+    },
+  ];
+
+  const entries: JournalEntry[] = [
+    {id: '1', timestamp: mkLocal(6, 10), market: 'Marché Nord ', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+    {id: '2', timestamp: mkLocal(6, 11), market: ' Marché Sud', product: 'Bougie', amount: 15, paymentMode: 'Espèces'},
+    {id: '3', timestamp: mkLocal(6, 15), market: 'Marché Nord', product: 'Bougie', amount: -10, paymentMode: 'CB'},
+    {id: '4', timestamp: mkLocal(6, 16), market: 'Marché Nord', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+  ];
+
+  const allReport = computeDailyKpisFromJournal(
+    entries,
+    marketsList.flatMap((m) => m.products),
+    'ALL',
+    '2026-12-06',
+    marketsList,
+  );
+  // Net units: Nord (1 - 1 + 1 = 1 @ cost 2), Sud (1 @ cost 6) => total revenue 25, cost 8, margin 17
+  assert.equal(allReport.filteredEntries.length, 4);
+  assert.equal(allReport.kpis.totalRevenue, 25);
+  assert.equal(allReport.kpis.totalMargin, 17);
+  assert.equal(allReport.kpis.totalUnits, 2);
+
+  // Hourly cumulative series for Marché Nord: 10h (+10 => 10), 15h (-10 => 0), 16h (+10 => 10)
+  const nordHourly = computeHourlySeries(entries, 'Marché Nord', '2026-12-06');
+  assert.equal(nordHourly.hourlySales[nordHourly.labels.indexOf('10h')], 10);
+  assert.equal(nordHourly.hourlySales[nordHourly.labels.indexOf('15h')], 0);
+  assert.equal(nordHourly.hourlySales[nordHourly.labels.indexOf('16h')], 10);
+  assert.equal(nordHourly.cumulativeSales[nordHourly.labels.indexOf('15h')], 0);
+  assert.equal(nordHourly.cumulativeSales[nordHourly.labels.indexOf('16h')], 10);
+});
+

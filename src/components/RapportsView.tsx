@@ -66,10 +66,15 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
   const [scope, setScope] = useState<string>(activeMarketTitle || 'ALL');
   const [dayFilter, setDayFilter] = useState<string>('ALL');
 
+  const matchedMarket = markets.find(
+    (m) => m.title.trim() === scope.trim(),
+  );
   const effectiveScope =
-    scope === 'ALL' || markets.some((m) => m.title === scope)
-      ? scope
-      : markets[0]?.title ?? 'ALL';
+    scope === 'ALL'
+      ? 'ALL'
+      : matchedMarket
+        ? matchedMarket.title
+        : markets[0]?.title ?? 'ALL';
 
   const availableDates = useMemo(
     () => getAvailableJournalDates(journal, effectiveScope),
@@ -87,7 +92,10 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     if (effectiveScope === 'ALL') {
       return markets.flatMap((m) => m.products);
     }
-    return markets.find((m) => m.title === effectiveScope)?.products ?? [];
+    return (
+      markets.find((m) => m.title.trim() === effectiveScope.trim())?.products ??
+      []
+    );
   }, [markets, effectiveScope]);
 
   const allMarketKpis = useMemo(
@@ -102,8 +110,9 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
         scopedProducts,
         effectiveScope,
         effectiveDay,
+        markets,
       ),
-    [journal, scopedProducts, effectiveScope, effectiveDay],
+    [journal, scopedProducts, effectiveScope, effectiveDay, markets],
   );
 
   const kpis = effectiveDay === 'ALL' ? allMarketKpis : dailyReport.kpis;
@@ -477,11 +486,20 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
 
       {/* Journal_Ventes rows */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
-        <h3 className="text-base font-bold text-slate-900 dark:text-white">
-          {effectiveDay === 'ALL'
-            ? 'Derniers mouvements enregistrés'
-            : 'Mouvements de la journée'}
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-base font-bold text-slate-900 dark:text-white">
+            {effectiveDay === 'ALL'
+              ? 'Derniers mouvements enregistrés'
+              : `Mouvements de la journée (${dailyReport.filteredEntries.length})`}
+          </h3>
+          {effectiveDay !== 'ALL' && (
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              {dailyReport.filteredEntries.length} ligne
+              {dailyReport.filteredEntries.length > 1 ? 's' : ''} sélectionnée
+              {dailyReport.filteredEntries.length > 1 ? 's' : ''}
+            </span>
+          )}
+        </div>
         {recentLogs.length === 0 ? (
           <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
             Aucune vente horodatée enregistrée pour ce périmètre pour le moment.
@@ -503,17 +521,12 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
                   const dt = parseJournalDate(entry.timestamp);
                   const timeStr = !dt
                     ? entry.timestamp
-                    : effectiveDay === 'ALL'
-                      ? dt.toLocaleString('fr-FR', {
-                          day: '2-digit',
-                          month: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })
-                      : dt.toLocaleTimeString('fr-FR', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        });
+                    : dt.toLocaleString('fr-FR', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      });
 
                   return (
                     <tr key={entry.id}>

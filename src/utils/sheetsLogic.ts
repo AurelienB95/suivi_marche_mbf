@@ -141,23 +141,59 @@ export function parseMarketSheetRows(rows: unknown[][]): {
 
 export function parseJournalDate(raw: unknown): Date | null {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000) {
-    // Google Sheets serial date (days since 1899-12-30)
+    // Google Sheets serial dates represent spreadsheet wall-clock time without TZ.
+    // Extract UTC components from serial epoch and construct a local Date so
+    // late-evening sales never shift across midnight due to local UTC offset.
     const utcMs = Math.round((raw - 25569) * 86400 * 1000);
-    const dt = new Date(utcMs);
-    return Number.isNaN(dt.getTime()) ? null : dt;
+    const utcDt = new Date(utcMs);
+    if (Number.isNaN(utcDt.getTime())) return null;
+    return new Date(
+      utcDt.getUTCFullYear(),
+      utcDt.getUTCMonth(),
+      utcDt.getUTCDate(),
+      utcDt.getUTCHours(),
+      utcDt.getUTCMinutes(),
+      utcDt.getUTCSeconds(),
+    );
   }
 
   const str = String(raw ?? '').trim();
   if (!str) return null;
 
-  // Handle French DD/MM/YYYY HH:mm(:ss) format if edited manually in Sheets
-  const frMatch = str.match(
-    /^(\d{2})\/(\d{2})\/(\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/,
+  // Date-only YYYY-MM-DD (avoid JS UTC-midnight shift in negative UTC offsets)
+  const isoDateOnly = str.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateOnly) {
+    const [, yyyy, mm, dd] = isoDateOnly;
+    const dt = new Date(Number(yyyy), Number(mm) - 1, Number(dd), 0, 0, 0);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  // Local YYYY-MM-DD HH:mm(:ss) without timezone designator
+  const isoLocalDateTime = str.match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/,
   );
-  if (frMatch) {
-    const [, dd, mm, yyyy, hh = '0', min = '0', ss = '0'] = frMatch;
+  if (isoLocalDateTime) {
+    const [, yyyy, mm, dd, hh, min, ss = '0'] = isoLocalDateTime;
     const dt = new Date(
       Number(yyyy),
+      Number(mm) - 1,
+      Number(dd),
+      Number(hh),
+      Number(min),
+      Number(ss),
+    );
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  }
+
+  // French D/M/YY(YY) [à] H[:h]mm(:ss) (must match 1-2 digit day/month before JS Date US MM/DD fallback)
+  const frMatch = str.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:(?:\s+à\s+|\s+|T)(\d{1,2})[:h](\d{2})(?::(\d{2}))?)?$/i,
+  );
+  if (frMatch) {
+    const [, dd, mm, rawYear, hh = '0', min = '0', ss = '0'] = frMatch;
+    const yyyy = rawYear.length === 2 ? 2000 + Number(rawYear) : Number(rawYear);
+    const dt = new Date(
+      yyyy,
       Number(mm) - 1,
       Number(dd),
       Number(hh),
@@ -179,12 +215,15 @@ export function toLocalDateKey(date: Date): string {
 }
 
 export function parseJournalRows(rows: unknown[][]): JournalEntry[] {
-  if (!rows || rows.length <= 1) return [];
+  if (!rows || rows.length === 0) return [];
   const entries: JournalEntry[] = [];
 
-  for (let i = 1; i < rows.length; i++) {
+  // Only skip row 0 if it is a header row (i.e. column A is not a valid date)
+  const startIndex = parseJournalDate(rows[0]?.[0]) ? 0 : 1;
+
+  for (let i = startIndex; i < rows.length; i++) {
     const row = rows[i];
-    if (!row || row.length < 5) continue;
+    if (!row || row.length < 4) continue;
     const parsedDate = parseJournalDate(row[0]);
     const timestamp = parsedDate ? parsedDate.toISOString() : String(row[0] ?? '').trim();
     const market = String(row[1] ?? '').trim();
@@ -193,8 +232,11 @@ export function parseJournalRows(rows: unknown[][]): JournalEntry[] {
     const rawMode = String(row[4] ?? '').trim();
     if (!timestamp || !market || !product) continue;
 
+    const lowerMode = rawMode.toLowerCase();
     const paymentMode: PaymentMode =
-      rawMode.toLowerCase().includes('cb') ? 'CB' : 'Espèces';
+      lowerMode.includes('cb') || lowerMode.includes('carte')
+        ? 'CB'
+        : 'Espèces';
 
     entries.push({
       id: `journal-${i + 1}`,
@@ -287,10 +329,11 @@ export function getAvailableJournalDates(
   entries: JournalEntry[],
   marketFilter: string,
 ): string[] {
+  const normalizedMarket = marketFilter.trim();
   const filtered =
-    marketFilter === 'ALL'
+    normalizedMarket === 'ALL'
       ? entries
-      : entries.filter((e) => e.market === marketFilter);
+      : entries.filter((e) => e.market.trim() === normalizedMarket);
 
   const dateSet = new Set<string>();
   for (const entry of filtered) {
@@ -307,16 +350,36 @@ export function computeDailyKpisFromJournal(
   referenceProducts: Product[],
   marketFilter: string,
   dayFilter: string,
+  marketsList?: Array<{title: string; products: Product[]}>,
 ): DailyReportResult {
-  const productLookup = new Map<string, Product>();
-  for (const p of referenceProducts) {
-    if (!productLookup.has(p.name)) {
-      productLookup.set(p.name, p);
+  const scopedLookup = new Map<string, Product>();
+  const nameFallbackLookup = new Map<string, Product>();
+
+  if (marketsList && marketsList.length > 0) {
+    for (const m of marketsList) {
+      const mKey = m.title.trim();
+      for (const p of m.products) {
+        const pKey = p.name.trim();
+        scopedLookup.set(`${mKey}:::${pKey}`, p);
+        if (!nameFallbackLookup.has(pKey)) {
+          nameFallbackLookup.set(pKey, p);
+        }
+      }
+    }
+  } else {
+    for (const p of referenceProducts) {
+      const pKey = p.name.trim();
+      if (!nameFallbackLookup.has(pKey)) {
+        nameFallbackLookup.set(pKey, p);
+      }
     }
   }
 
+  const normalizedMarket = marketFilter.trim();
   const filteredEntries = entries.filter((entry) => {
-    if (marketFilter !== 'ALL' && entry.market !== marketFilter) return false;
+    if (normalizedMarket !== 'ALL' && entry.market.trim() !== normalizedMarket) {
+      return false;
+    }
     if (dayFilter === 'ALL') return true;
     const dt = parseJournalDate(entry.timestamp);
     return dt ? toLocalDateKey(dt) === dayFilter : false;
@@ -330,7 +393,11 @@ export function computeDailyKpisFromJournal(
   const breakdownMap = new Map<string, DailyProductBreakdown>();
 
   for (const entry of filteredEntries) {
-    const matched = productLookup.get(entry.product);
+    const entryMarket = entry.market.trim();
+    const entryProduct = entry.product.trim();
+    const matched =
+      scopedLookup.get(`${entryMarket}:::${entryProduct}`) ??
+      nameFallbackLookup.get(entryProduct);
     let unitsDelta = 0;
     let costDelta = 0;
 
@@ -355,8 +422,8 @@ export function computeDailyKpisFromJournal(
     totalMargin += marginDelta;
     totalUnits += unitsDelta;
 
-    const current = breakdownMap.get(entry.product) ?? {
-      productName: entry.product,
+    const current = breakdownMap.get(entryProduct) ?? {
+      productName: entryProduct,
       unitsCB: 0,
       unitsCash: 0,
       revenue: 0,
@@ -369,7 +436,7 @@ export function computeDailyKpisFromJournal(
     }
     current.revenue = roundCurrency(current.revenue + entry.amount);
     current.margin = roundCurrency(current.margin + marginDelta);
-    breakdownMap.set(entry.product, current);
+    breakdownMap.set(entryProduct, current);
   }
 
   const productBreakdown = [...breakdownMap.values()]
@@ -405,10 +472,11 @@ export function computeHourlySeries(
   marketFilter: string,
   dayFilter: string = 'ALL',
 ): HourlySeriesResult {
+  const normalizedMarket = marketFilter.trim();
   const filteredByMarket =
-    marketFilter === 'ALL'
+    normalizedMarket === 'ALL'
       ? entries
-      : entries.filter((e) => e.market === marketFilter);
+      : entries.filter((e) => e.market.trim() === normalizedMarket);
 
   const parsedEntries: Array<{hour: number; dateKey: string; amount: number}> = [];
   for (const entry of filteredByMarket) {
@@ -448,11 +516,12 @@ export function computeHourlySeries(
 
   let runningTotal = 0;
   for (let h = minHour; h <= maxHour; h++) {
-    const bucket = roundCurrency(Math.max(0, hourlyMap.get(h) ?? 0));
-    runningTotal = roundCurrency(runningTotal + bucket);
+    const rawBucket = hourlyMap.get(h) ?? 0;
+    const displayBucket = roundCurrency(Math.max(0, rawBucket));
+    runningTotal = roundCurrency(runningTotal + rawBucket);
     labels.push(`${String(h).padStart(2, '0')}h`);
-    hourlySales.push(bucket);
-    cumulativeSales.push(runningTotal);
+    hourlySales.push(displayBucket);
+    cumulativeSales.push(roundCurrency(Math.max(0, runningTotal)));
   }
 
   return {

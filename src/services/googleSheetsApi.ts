@@ -115,6 +115,24 @@ function quoteSheetName(name: string): string {
   return `'${name.replace(/'/g, "''")}'`;
 }
 
+// Per-spreadsheet sequential write queue so rapid taps never overwrite newer
+// Sheet counters with slower earlier requests or interleave Journal rows.
+const sheetWriteQueues = new Map<string, Promise<void>>();
+
+function enqueueSheetWrite<T>(
+  spreadsheetId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const prev = sheetWriteQueues.get(spreadsheetId) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  const cleanup = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  sheetWriteQueues.set(spreadsheetId, cleanup);
+  return next;
+}
+
 export async function ensureJournalSheet(
   spreadsheetId: string,
   metadata: SpreadsheetMetadata,
@@ -180,9 +198,9 @@ export async function fetchSpreadsheetData(
 
   const ranges = [
     ...marketSheets.map(
-      (s) => `${quoteSheetName(s.properties.title)}!A1:I1000`,
+      (s) => `${quoteSheetName(s.properties.title)}!A:I`,
     ),
-    `${quoteSheetName(JOURNAL_SHEET_NAME)}!A1:E5000`,
+    `${quoteSheetName(JOURNAL_SHEET_NAME)}!A:E`,
   ];
 
   const queryParams = ranges
@@ -435,19 +453,21 @@ export async function writeProductRowInSheet(
   product: Product,
   accessToken: string,
 ): Promise<void> {
-  const rowValues = buildProductRowValues(product, product.rowIndex);
-  await sheetsFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${quoteSheetName(marketTitle)}!A${product.rowIndex}:I${product.rowIndex}`,
-    )}?valueInputOption=USER_ENTERED`,
-    accessToken,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        values: [rowValues],
-      }),
-    },
-  );
+  return enqueueSheetWrite(spreadsheetId, async () => {
+    const rowValues = buildProductRowValues(product, product.rowIndex);
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${quoteSheetName(marketTitle)}!A${product.rowIndex}:I${product.rowIndex}`,
+      )}?valueInputOption=USER_ENTERED`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          values: [rowValues],
+        }),
+      },
+    );
+  });
 }
 
 export async function updateSaleAndLogInSheet(
@@ -462,33 +482,35 @@ export async function updateSaleAndLogInSheet(
   timestamp: string,
   accessToken: string,
 ): Promise<void> {
-  // 1. Update CB and Espèces counters on the market tab
-  await sheetsFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${quoteSheetName(marketTitle)}!D${rowIndex}:E${rowIndex}`,
-    )}?valueInputOption=USER_ENTERED`,
-    accessToken,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        values: [[newCB, newCash]],
-      }),
-    },
-  );
+  return enqueueSheetWrite(spreadsheetId, async () => {
+    // 1. Update CB and Espèces counters on the market tab
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${quoteSheetName(marketTitle)}!D${rowIndex}:E${rowIndex}`,
+      )}?valueInputOption=USER_ENTERED`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          values: [[newCB, newCash]],
+        }),
+      },
+    );
 
-  // 2. Append timestamped transaction to Journal_Ventes
-  await sheetsFetch(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
-      `${quoteSheetName(JOURNAL_SHEET_NAME)}!A:E`,
-    )}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    accessToken,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        values: [[timestamp, marketTitle, productName, amountDelta, paymentMode]],
-      }),
-    },
-  );
+    // 2. Append verbatim ISO timestamp and numeric amount to Journal_Ventes
+    await sheetsFetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(
+        `${quoteSheetName(JOURNAL_SHEET_NAME)}!A:E`,
+      )}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          values: [[timestamp, marketTitle, productName, amountDelta, paymentMode]],
+        }),
+      },
+    );
+  });
 }
 
 interface GooglePickerGlobal {
