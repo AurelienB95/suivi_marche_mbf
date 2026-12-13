@@ -380,4 +380,46 @@ test('computeJournalVsMarketReconciliation detects discrepancies, daily sums, du
   assert.equal(recon.suspectedDuplicates[0].product, 'Vin chaud');
 });
 
+test('Tout le marché from Journal_Ventes strictly equals the sum of all individual days', () => {
+  const products: Product[] = [
+    {id: 'p1', rowIndex: 2, name: 'Vin chaud', purchasePrice: 1, salePrice: 4, salesCB: 0, salesCash: 0},
+    {id: 'p2', rowIndex: 3, name: 'Bougie', purchasePrice: 3, salePrice: 10, salesCB: 0, salesCash: 0},
+  ];
+  const entries: JournalEntry[] = [
+    {id: '1', timestamp: '2026-12-12T10:15:00', market: 'M1', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '2', timestamp: '2026-12-12T14:20:00', market: 'M1', product: 'Bougie', amount: 10, paymentMode: 'Espèces'},
+    {id: '3', timestamp: '2026-12-13T11:00:00', market: 'M1', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: '4', timestamp: '2026-12-13T15:30:00', market: 'M1', product: 'Vin chaud', amount: -4, paymentMode: 'CB'},
+    {id: '5', timestamp: '2026-12-13T16:00:00', market: 'M1', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+    // Corrupt/unparseable date row must be excluded from both ALL and per-day
+    {id: '6', timestamp: 'not-a-date', market: 'M1', product: 'Bougie', amount: 99, paymentMode: 'CB'},
+  ];
+
+  const allReport = computeDailyKpisFromJournal(entries, products, 'M1', 'ALL');
+  const dates = getAvailableJournalDates(entries, 'M1');
+  assert.deepEqual(dates, ['2026-12-13', '2026-12-12']);
+
+  let sumRev = 0;
+  let sumCB = 0;
+  let sumCash = 0;
+  let sumMargin = 0;
+  let sumUnits = 0;
+  for (const d of dates) {
+    const dayReport = computeDailyKpisFromJournal(entries, products, 'M1', d);
+    sumRev += dayReport.kpis.totalRevenue;
+    sumCB += dayReport.kpis.totalCB;
+    sumCash += dayReport.kpis.totalCash;
+    sumMargin += dayReport.kpis.totalMargin;
+    sumUnits += dayReport.kpis.totalUnits;
+  }
+
+  assert.equal(allReport.kpis.totalRevenue, sumRev);
+  assert.equal(allReport.kpis.totalCB, sumCB);
+  assert.equal(allReport.kpis.totalCash, sumCash);
+  assert.equal(allReport.kpis.totalMargin, sumMargin);
+  assert.equal(allReport.kpis.totalUnits, sumUnits);
+  assert.equal(allReport.kpis.totalRevenue, 24);
+});
+
+
 

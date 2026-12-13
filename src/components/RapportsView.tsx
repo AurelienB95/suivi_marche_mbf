@@ -20,7 +20,6 @@ import {
   computeDailyKpisFromJournal,
   computeHourlySeries,
   computeJournalVsMarketReconciliation,
-  computeMarketKpis,
   formatEuro,
   getAvailableJournalDates,
   parseJournalDate,
@@ -101,11 +100,6 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     );
   }, [markets, effectiveScope]);
 
-  const allMarketKpis = useMemo(
-    () => computeMarketKpis(scopedProducts),
-    [scopedProducts],
-  );
-
   const dailyReport = useMemo(
     () =>
       computeDailyKpisFromJournal(
@@ -118,7 +112,9 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     [journal, scopedProducts, effectiveScope, effectiveDay, markets],
   );
 
-  const kpis = effectiveDay === 'ALL' ? allMarketKpis : dailyReport.kpis;
+  // Single source of truth: Journal_Ventes for both "Tout le marché" and each day,
+  // guaranteeing that summing every day always equals "Tout le marché".
+  const kpis = dailyReport.kpis;
 
   const hourly = useMemo(
     () => computeHourlySeries(journal, effectiveScope, effectiveDay),
@@ -319,8 +315,8 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {effectiveDay === 'ALL'
-              ? 'Vue globale du marché (tous les jours confondus)'
-              : `Bilan du ${formatFrenchDayOption(effectiveDay, todayKey)}`}
+              ? 'Vue globale du marché — somme exacte de tous les jours (source : Journal_Ventes)'
+              : `Bilan du ${formatFrenchDayOption(effectiveDay, todayKey)} (source : Journal_Ventes)`}
           </p>
         </div>
 
@@ -454,24 +450,24 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
             <div className="min-w-0 flex-1 space-y-3">
               <div>
                 <h3 className="text-sm font-bold text-amber-950 dark:text-amber-100">
-                  Contrôle de cohérence : Onglet Marché vs Journal des ventes
+                  Note de cohérence : Onglet Marché vs Journal des ventes
                 </h3>
                 <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90">
-                  La vue « Tout le marché » lit les compteurs produits de l’onglet du marché (
-                  <span className="font-mono-tabular font-semibold">
-                    {formatEuro(reconciliation.marketTotalRevenue)}
-                  </span>
-                  ), tandis que les vues par jour additionnent les lignes horodatées de{' '}
+                  Tous les rapports ci-dessous (<strong>Tout le marché</strong> et chaque jour) sont désormais calculés depuis la même source{' '}
                   <code className="font-mono-tabular">Journal_Ventes</code> (
                   <span className="font-mono-tabular font-semibold">
                     {formatEuro(reconciliation.journalTotalRevenue)}
                   </span>
-                  ). Écart total :{' '}
+                  ). Les compteurs de l’onglet produit affichent{' '}
+                  <span className="font-mono-tabular font-semibold">
+                    {formatEuro(reconciliation.marketTotalRevenue)}
+                  </span>{' '}
+                  (écart :{' '}
                   <span className="font-mono-tabular font-bold">
                     {reconciliation.revenueDiff > 0 ? '+' : ''}
                     {formatEuro(reconciliation.revenueDiff)}
                   </span>
-                  .
+                  ).
                 </p>
               </div>
 
@@ -605,71 +601,73 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
         </div>
       </div>
 
-      {/* Product breakdown when viewing a specific day */}
-      {effectiveDay !== 'ALL' && (
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
-          <h3 className="text-base font-bold text-slate-900 dark:text-white">
-            Ventes par produit sur la journée
-          </h3>
-          {dailyReport.productBreakdown.length === 0 ? (
-            <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
-              Aucune vente enregistrée pour cette journée.
-            </p>
-          ) : (
-            <div className="mt-3 overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                    <th className="py-2 pr-3 font-medium">Produit</th>
-                    <th className="py-2 pr-3 text-right font-medium">CB</th>
-                    <th className="py-2 pr-3 text-right font-medium">Espèces</th>
-                    <th className="py-2 pr-3 text-right font-medium">CA</th>
-                    <th className="py-2 text-right font-medium">Marge</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {dailyReport.productBreakdown.map((item) => (
-                    <tr key={item.productName}>
-                      <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-white">
-                        {item.productName}
-                      </td>
-                      <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-blue-700 dark:text-blue-400">
-                        {item.unitsCB}
-                      </td>
-                      <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-emerald-700 dark:text-emerald-400">
-                        {item.unitsCash}
-                      </td>
-                      <td className="py-2.5 pr-3 text-right font-mono-tabular font-semibold text-slate-900 dark:text-white">
-                        {formatEuro(item.revenue)}
-                      </td>
-                      <td className="py-2.5 text-right font-mono-tabular text-xs text-slate-600 dark:text-slate-300">
-                        {formatEuro(item.margin)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-                <tfoot>
-                  <tr className="border-t-2 border-slate-200 font-bold text-slate-900 dark:border-slate-700 dark:text-white">
-                    <td className="py-2.5 pr-3">Total du jour</td>
+      {/* Product breakdown (consistent across ALL and single-day views) */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
+        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+          {effectiveDay === 'ALL'
+            ? 'Ventes par produit (tout le marché)'
+            : 'Ventes par produit sur la journée'}
+        </h3>
+        {dailyReport.productBreakdown.length === 0 ? (
+          <p className="mt-3 text-sm text-slate-500 dark:text-slate-400">
+            Aucune vente enregistrée pour cette période.
+          </p>
+        ) : (
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                  <th className="py-2 pr-3 font-medium">Produit</th>
+                  <th className="py-2 pr-3 text-right font-medium">CB</th>
+                  <th className="py-2 pr-3 text-right font-medium">Espèces</th>
+                  <th className="py-2 pr-3 text-right font-medium">CA</th>
+                  <th className="py-2 text-right font-medium">Marge</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {dailyReport.productBreakdown.map((item) => (
+                  <tr key={item.productName}>
+                    <td className="py-2.5 pr-3 font-medium text-slate-900 dark:text-white">
+                      {item.productName}
+                    </td>
                     <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-blue-700 dark:text-blue-400">
-                      {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCB, 0)}
+                      {item.unitsCB}
                     </td>
                     <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-emerald-700 dark:text-emerald-400">
-                      {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCash, 0)}
+                      {item.unitsCash}
                     </td>
-                    <td className="py-2.5 pr-3 text-right font-mono-tabular">
-                      {formatEuro(dailyReport.kpis.totalRevenue)}
+                    <td className="py-2.5 pr-3 text-right font-mono-tabular font-semibold text-slate-900 dark:text-white">
+                      {formatEuro(item.revenue)}
                     </td>
-                    <td className="py-2.5 text-right font-mono-tabular text-xs">
-                      {formatEuro(dailyReport.kpis.totalMargin)}
+                    <td className="py-2.5 text-right font-mono-tabular text-xs text-slate-600 dark:text-slate-300">
+                      {formatEuro(item.margin)}
                     </td>
                   </tr>
-                </tfoot>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="border-t-2 border-slate-200 font-bold text-slate-900 dark:border-slate-700 dark:text-white">
+                  <td className="py-2.5 pr-3">
+                    {effectiveDay === 'ALL' ? 'Total du marché' : 'Total du jour'}
+                  </td>
+                  <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-blue-700 dark:text-blue-400">
+                    {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCB, 0)}
+                  </td>
+                  <td className="py-2.5 pr-3 text-right font-mono-tabular text-xs text-emerald-700 dark:text-emerald-400">
+                    {dailyReport.productBreakdown.reduce((s, i) => s + i.unitsCash, 0)}
+                  </td>
+                  <td className="py-2.5 pr-3 text-right font-mono-tabular">
+                    {formatEuro(dailyReport.kpis.totalRevenue)}
+                  </td>
+                  <td className="py-2.5 text-right font-mono-tabular text-xs">
+                    {formatEuro(dailyReport.kpis.totalMargin)}
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        )}
+      </div>
 
       {/* Journal_Ventes rows */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">
@@ -744,11 +742,13 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
                   );
                 })}
               </tbody>
-              {effectiveDay !== 'ALL' && (
+              {dailyReport.filteredEntries.length > 0 && (
                 <tfoot>
                   <tr className="border-t-2 border-slate-200 font-bold text-slate-900 dark:border-slate-700 dark:text-white">
                     <td colSpan={4} className="py-2.5 pr-3 text-xs">
-                      Somme des {dailyReport.filteredEntries.length} lignes sélectionnées
+                      {effectiveDay === 'ALL'
+                        ? `Somme des ${dailyReport.filteredEntries.length} mouvements du marché`
+                        : `Somme des ${dailyReport.filteredEntries.length} lignes sélectionnées`}
                     </td>
                     <td className="py-2.5 text-right font-mono-tabular">
                       {formatEuro(recentLogsTotal)}

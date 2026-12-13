@@ -388,9 +388,10 @@ export function computeDailyKpisFromJournal(
     if (normalizedMarket !== 'ALL' && entry.market.trim() !== normalizedMarket) {
       return false;
     }
-    if (dayFilter === 'ALL') return true;
     const dt = parseJournalDate(entry.timestamp);
-    return dt ? toLocalDateKey(dt) === dayFilter : false;
+    if (!dt) return false;
+    if (dayFilter === 'ALL') return true;
+    return toLocalDateKey(dt) === dayFilter;
   });
 
   let totalCB = 0;
@@ -611,11 +612,16 @@ export function computeJournalVsMarketReconciliation(
     marketsList,
   );
 
-  // Per-day breakdown + unparsed count
+  // Per-day breakdown + unparsed count across all market-scoped entries
+  const marketScopedEntries =
+    normalizedMarket === 'ALL'
+      ? entries
+      : entries.filter((e) => e.market.trim() === normalizedMarket);
+
   const dayMap = new Map<string, ReconciliationDaySummary>();
   let unparsedDateCount = 0;
 
-  for (const entry of journalAllReport.filteredEntries) {
+  for (const entry of marketScopedEntries) {
     const dt = parseJournalDate(entry.timestamp);
     if (!dt) {
       unparsedDateCount += 1;
