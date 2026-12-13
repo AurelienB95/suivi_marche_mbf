@@ -1,6 +1,6 @@
 export type PaymentMode = 'CB' | 'Espèces';
 
-export type AppTab = 'caisse' | 'rapports' | 'reglages';
+export type AppTab = 'caisse' | 'rapports' | 'controle' | 'reglages';
 
 export type ThemeMode = 'light' | 'dark';
 

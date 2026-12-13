@@ -8,6 +8,7 @@ import {
   computeJournalVsMarketReconciliation,
   computeMarketKpis,
   extractSpreadsheetId,
+  findSuspectedDuplicateEntryIds,
   getAvailableJournalDates,
   hasValidMarketHeaders,
   parseFrenchNumber,
@@ -473,6 +474,32 @@ test('reconcileJournalToMarkets aligns Journal_Ventes strictly to Caisse so Same
   assert.equal(summedDaysRev, caisseKpis.totalRevenue);
 });
 
+test('findSuspectedDuplicateEntryIds flags 10s repeats and 60s excess repeats while leaving aligned sales clean', () => {
+  const markets = [
+    {
+      title: 'Marché Noël',
+      products: [
+        {id: 'p1', rowIndex: 2, name: 'Vin chaud', purchasePrice: 1, salePrice: 4, salesCB: 1, salesCash: 0},
+        {id: 'p2', rowIndex: 3, name: 'Bougie', purchasePrice: 3, salePrice: 10, salesCB: 2, salesCash: 0},
+      ],
+    },
+  ];
 
+  const entries: JournalEntry[] = [
+    // Vin chaud CB: Caisse = 1, Journal = 3 (excess!).
+    // d1 at 10:00:00, d2 at 10:00:08 (<=10s), d3 at 10:00:45 (<=60s while bucket has excess)
+    {id: 'd1', timestamp: '2026-12-12T10:00:00.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: 'd2', timestamp: '2026-12-12T10:00:08.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    {id: 'd3', timestamp: '2026-12-12T10:00:45.000Z', market: 'Marché Noël', product: 'Vin chaud', amount: 4, paymentMode: 'CB'},
+    // Bougie CB: Caisse = 2, Journal = 2 (aligned, 30s apart => must NOT be flagged)
+    {id: 'b1', timestamp: '2026-12-12T11:00:00.000Z', market: 'Marché Noël', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+    {id: 'b2', timestamp: '2026-12-12T11:00:30.000Z', market: 'Marché Noël', product: 'Bougie', amount: 10, paymentMode: 'CB'},
+  ];
 
-
+  const suspected = findSuspectedDuplicateEntryIds(entries, markets, 'Marché Noël');
+  assert.equal(suspected.has('d1'), false);
+  assert.equal(suspected.has('d2'), true);
+  assert.equal(suspected.has('d3'), true);
+  assert.equal(suspected.has('b1'), false);
+  assert.equal(suspected.has('b2'), false);
+});

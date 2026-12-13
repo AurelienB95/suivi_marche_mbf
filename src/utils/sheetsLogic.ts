@@ -998,6 +998,96 @@ export function reconcileJournalToMarkets(
   });
 }
 
+/**
+ * Identifies Journal_Ventes entry IDs that are likely duplicates of a preceding
+ * identical sale (same market, product, paymentMode, positive amount):
+ * - Always flags entries within <= 10 seconds of the previous matching sale.
+ * - If that (market, product, paymentMode) bucket currently has more units in
+ *   Journal_Ventes than in Caisse, also flags repeats within <= 60 seconds.
+ */
+export function findSuspectedDuplicateEntryIds(
+  entries: JournalEntry[],
+  marketsList: Array<{title: string; products: Product[]}>,
+  marketFilter = 'ALL',
+): Set<string> {
+  const normalizedMarket = marketFilter.trim();
+  const caisseUnitsByBucket = new Map<string, number>();
+  const salePriceByBucket = new Map<string, number>();
+
+  for (const m of marketsList) {
+    const mTitle = m.title.trim();
+    if (normalizedMarket !== 'ALL' && mTitle !== normalizedMarket) continue;
+    for (const p of m.products) {
+      const pName = p.name.trim();
+      caisseUnitsByBucket.set(getGroupBucketKey(mTitle, pName, 'CB'), p.salesCB);
+      caisseUnitsByBucket.set(getGroupBucketKey(mTitle, pName, 'Espèces'), p.salesCash);
+      salePriceByBucket.set(`${mTitle}:::${pName}`, p.salePrice);
+    }
+  }
+
+  const scopedDated = entries
+    .filter((e) => {
+      if (normalizedMarket !== 'ALL' && e.market.trim() !== normalizedMarket) {
+        return false;
+      }
+      return e.amount > 0 && parseJournalDate(e.timestamp) !== null;
+    })
+    .map((e) => ({
+      entry: e,
+      ms: parseJournalDate(e.timestamp)!.getTime(),
+    }))
+    .sort((a, b) => a.ms - b.ms);
+
+  // Compute net journal units per bucket to check for excess vs Caisse
+  const journalUnitsByBucket = new Map<string, number>();
+  for (const e of entries) {
+    if (normalizedMarket !== 'ALL' && e.market.trim() !== normalizedMarket) {
+      continue;
+    }
+    const dt = parseJournalDate(e.timestamp);
+    if (!dt || e.amount === 0) continue;
+    const mTitle = e.market.trim();
+    const pName = e.product.trim();
+    const bucketKey = getGroupBucketKey(mTitle, pName, e.paymentMode);
+    const price = salePriceByBucket.get(`${mTitle}:::${pName}`) ?? 0;
+    const units =
+      price > 0
+        ? Math.round(e.amount / price) || (e.amount > 0 ? 1 : -1)
+        : e.amount > 0
+          ? 1
+          : -1;
+    journalUnitsByBucket.set(
+      bucketKey,
+      (journalUnitsByBucket.get(bucketKey) ?? 0) + units,
+    );
+  }
+
+  const duplicates = new Set<string>();
+  const lastSeenBySignature = new Map<string, number>();
+
+  for (const {entry, ms} of scopedDated) {
+    const bucketKey = getGroupBucketKey(
+      entry.market,
+      entry.product,
+      entry.paymentMode,
+    );
+    const sig = `${bucketKey}:::${entry.amount}`;
+    const prevMs = lastSeenBySignature.get(sig);
+    const hasExcess =
+      (journalUnitsByBucket.get(bucketKey) ?? 0) >
+      (caisseUnitsByBucket.get(bucketKey) ?? 0);
+    const thresholdMs = hasExcess ? 60_000 : 10_000;
+
+    if (prevMs !== undefined && ms - prevMs <= thresholdMs) {
+      duplicates.add(entry.id);
+    } else {
+      lastSeenBySignature.set(sig, ms);
+    }
+  }
+
+  return duplicates;
+}
+
 export function formatEuro(amount: number): string {
   return new Intl.NumberFormat('fr-FR', {
     style: 'currency',

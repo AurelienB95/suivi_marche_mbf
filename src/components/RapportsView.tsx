@@ -15,11 +15,9 @@ import {
 } from 'chart.js';
 import {Chart} from 'react-chartjs-2';
 import type {JournalEntry, MarketTab, ThemeMode} from '../types/pos';
-import {AlertTriangle} from 'lucide-react';
 import {
   computeDailyKpisFromJournal,
   computeHourlySeries,
-  computeJournalVsMarketReconciliation,
   computeMarketKpis,
   formatEuro,
   getAvailableJournalDates,
@@ -46,8 +44,6 @@ interface RapportsViewProps {
   activeMarketTitle: string;
   journal: JournalEntry[];
   theme: ThemeMode;
-  isSyncing?: boolean;
-  onAlignJournalToCaisse?: () => void;
 }
 
 function formatFrenchDayOption(dateKey: string, todayKey: string): string {
@@ -68,8 +64,6 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
   activeMarketTitle,
   journal,
   theme,
-  isSyncing = false,
-  onAlignJournalToCaisse,
 }) => {
   const [scope, setScope] = useState<string>(activeMarketTitle || 'ALL');
   const [dayFilter, setDayFilter] = useState<string>('ALL');
@@ -161,22 +155,6 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
     () => computeHourlySeries(journal, effectiveScope, effectiveDay),
     [journal, effectiveScope, effectiveDay],
   );
-
-  const reconciliation = useMemo(
-    () =>
-      computeJournalVsMarketReconciliation(
-        journal,
-        scopedProducts,
-        effectiveScope,
-        markets,
-      ),
-    [journal, scopedProducts, effectiveScope, markets],
-  );
-
-  const hasCoherenceWarning =
-    Math.abs(reconciliation.revenueDiff) >= 0.01 ||
-    reconciliation.unparsedDateCount > 0 ||
-    reconciliation.suspectedDuplicates.length > 0;
 
   const recentLogs = useMemo(() => {
     const sorted = [...dailyReport.filteredEntries].sort((a, b) => {
@@ -474,162 +452,6 @@ export const RapportsView: React.FC<RapportsViewProps> = ({
           </p>
         </div>
       </div>
-
-      {/* Coherence audit panel if Market Tab != Journal_Ventes */}
-      {hasCoherenceWarning && (
-        <div
-          role="region"
-          aria-label="Contrôle de cohérence entre onglet marché et journal"
-          data-testid="reconciliation-panel"
-          className="rounded-2xl border border-amber-300 bg-amber-50/90 p-4 sm:p-5 dark:border-amber-800 dark:bg-amber-950/40"
-        >
-          <div className="flex items-start gap-3">
-            <AlertTriangle
-              className="mt-0.5 h-5 w-5 shrink-0 text-amber-700 dark:text-amber-400"
-              aria-hidden="true"
-            />
-            <div className="min-w-0 flex-1 space-y-3">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                <div>
-                  <h3 className="text-sm font-bold text-amber-950 dark:text-amber-100">
-                    Écart détecté entre la Caisse et l'historique par jour
-                  </h3>
-                  <p className="mt-1 text-xs text-amber-900/90 dark:text-amber-200/90">
-                    Votre <strong>Caisse</strong> totalise{' '}
-                    <span className="font-mono-tabular font-bold">
-                      {formatEuro(reconciliation.marketTotalRevenue)}
-                    </span>
-                    , alors que les lignes de{' '}
-                    <code className="font-mono-tabular">Journal_Ventes</code> totalisent{' '}
-                    <span className="font-mono-tabular font-semibold">
-                      {formatEuro(reconciliation.journalTotalRevenue)}
-                    </span>{' '}
-                    (écart :{' '}
-                    <span className="font-mono-tabular font-bold">
-                      {reconciliation.revenueDiff > 0 ? '+' : ''}
-                      {formatEuro(reconciliation.revenueDiff)}
-                    </span>
-                    ). Alignez le journal pour que la somme des jours retrouve exactement votre Caisse.
-                  </p>
-                </div>
-
-                {onAlignJournalToCaisse && (
-                  <button
-                    type="button"
-                    onClick={onAlignJournalToCaisse}
-                    disabled={isSyncing}
-                    className="min-h-[40px] shrink-0 rounded-xl bg-amber-700 px-3.5 py-2 text-xs font-bold text-white transition-colors hover:bg-amber-800 disabled:opacity-50 whitespace-nowrap"
-                  >
-                    Aligner le journal sur la Caisse
-                  </button>
-                )}
-              </div>
-
-              {reconciliation.dailyTotals.length > 0 && (
-                <div className="flex flex-wrap gap-2">
-                  {reconciliation.dailyTotals.map((day) => (
-                    <button
-                      key={day.dateKey}
-                      type="button"
-                      onClick={() => setDayFilter(day.dateKey)}
-                      className="rounded-lg border border-amber-300 bg-white/80 px-2.5 py-1 text-xs text-amber-950 hover:bg-white dark:border-amber-700 dark:bg-slate-900/80 dark:text-amber-100"
-                    >
-                      <span className="font-semibold">
-                        {formatFrenchDayOption(day.dateKey, todayKey)}
-                      </span>{' '}
-                      :{' '}
-                      <span className="font-mono-tabular font-bold">
-                        {formatEuro(day.revenue)}
-                      </span>{' '}
-                      <span className="text-amber-700 dark:text-amber-300">
-                        ({day.rowCount} lig.)
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {reconciliation.unparsedDateCount > 0 && (
-                <p className="text-xs font-semibold text-red-700 dark:text-red-300">
-                  {reconciliation.unparsedDateCount} ligne(s) de Journal_Ventes ont une date illisible et sont exclues du filtre par jour.
-                </p>
-              )}
-
-              {reconciliation.suspectedDuplicates.length > 0 && (
-                <div className="rounded-xl border border-amber-200 bg-white/80 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-slate-900/70 dark:text-amber-100">
-                  <p className="font-semibold">
-                    {reconciliation.suspectedDuplicates.length} doublon(s) probable(s) détecté(s) (&lt;= 2 s d’écart dans Journal_Ventes) :
-                  </p>
-                  <ul className="mt-1.5 space-y-1">
-                    {reconciliation.suspectedDuplicates.slice(0, 8).map((dup, idx) => {
-                      const dt = parseJournalDate(dup.secondTimestamp);
-                      const dtStr = dt
-                        ? dt.toLocaleString('fr-FR', {
-                            day: '2-digit',
-                            month: '2-digit',
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })
-                        : dup.secondTimestamp;
-                      return (
-                        <li key={`${dup.secondTimestamp}-${idx}`} className="font-mono-tabular">
-                          {dtStr} · {dup.product} ({dup.paymentMode}) +{formatEuro(dup.amount)}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </div>
-              )}
-
-              {reconciliation.productDiscrepancies.length > 0 && (
-                <div className="overflow-x-auto rounded-xl border border-amber-200 bg-white/85 dark:border-amber-800 dark:bg-slate-900/75">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-amber-200 text-amber-900 dark:border-amber-800 dark:text-amber-200">
-                        <th className="px-3 py-2 font-semibold">Produit</th>
-                        <th className="px-3 py-2 text-right font-semibold">Onglet Marché</th>
-                        <th className="px-3 py-2 text-right font-semibold">Journal_Ventes</th>
-                        <th className="px-3 py-2 text-right font-semibold">Écart</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-amber-100 dark:divide-amber-900/50">
-                      {reconciliation.productDiscrepancies.map((item) => (
-                        <tr key={`${item.marketName}-${item.productName}`}>
-                          <td className="px-3 py-2 font-medium text-slate-900 dark:text-white">
-                            {item.productName}
-                            {effectiveScope === 'ALL' && item.marketName ? (
-                              <span className="ml-1.5 text-[11px] text-slate-500">
-                                ({item.marketName})
-                              </span>
-                            ) : null}
-                            {item.missingInMarket ? (
-                              <span className="ml-1.5 text-[11px] text-red-700 dark:text-red-400">
-                                absent de l'onglet
-                              </span>
-                            ) : null}
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono-tabular text-slate-700 dark:text-slate-300">
-                            {item.marketUnitsCB + item.marketUnitsCash} ({formatEuro(item.marketRevenue)})
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono-tabular text-slate-700 dark:text-slate-300">
-                            {item.journalUnitsCB + item.journalUnitsCash} ({formatEuro(item.journalRevenue)})
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono-tabular font-bold text-amber-800 dark:text-amber-300">
-                            {item.unitDiff > 0 ? '+' : ''}
-                            {item.unitDiff} ({item.revenueDiff > 0 ? '+' : ''}
-                            {formatEuro(item.revenueDiff)})
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Mixed Bar (1h spikes) + Cumulative Line Chart.js Graph */}
       <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 dark:border-slate-800 dark:bg-slate-900">

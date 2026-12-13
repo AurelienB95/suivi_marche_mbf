@@ -2,6 +2,7 @@ import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   BarChart3,
   Calculator,
+  ListChecks,
   Moon,
   RefreshCw,
   Settings,
@@ -55,6 +56,7 @@ import {
 } from './services/googleSheetsApi';
 import {CaisseView} from './components/CaisseView';
 import {RapportsView} from './components/RapportsView';
+import {ControleView} from './components/ControleView';
 import {ReglagesView} from './components/ReglagesView';
 import {ProductModal} from './components/ProductModal';
 import {NewMarketModal} from './components/NewMarketModal';
@@ -112,6 +114,10 @@ export default function App() {
   const [journal, setJournal] = useState<JournalEntry[]>(
     initialSnapshot.journal,
   );
+  const journalRef = useRef<JournalEntry[]>(journal);
+  useEffect(() => {
+    journalRef.current = journal;
+  }, [journal]);
   const [activeMarketTitle, setActiveMarketTitle] = useState<string>(() => {
     const savedConfig = loadSheetConfig();
     if (
@@ -846,6 +852,44 @@ export default function App() {
     });
   };
 
+  const handleDeleteJournalEntry = async (entry: JournalEntry) => {
+    const previousJournal = journalRef.current;
+    const nextJournal = previousJournal.filter((item) => item.id !== entry.id);
+    if (nextJournal.length === previousJournal.length) return;
+
+    journalRef.current = nextJournal;
+    setJournal(nextJournal);
+
+    if (!sheetConfig) {
+      showToast(`Ligne « ${entry.product} » supprimée.`);
+      return;
+    }
+
+    setIsSyncing(true);
+    try {
+      let token = accessToken;
+      if (!token) {
+        const res = await googleSignIn();
+        setUser(res.user);
+        setAccessToken(res.accessToken);
+        token = res.accessToken;
+      }
+      await replaceJournalRowsInSheet(
+        sheetConfig.spreadsheetId,
+        nextJournal,
+        token,
+      );
+      await syncFromSpreadsheet(sheetConfig, token);
+      showToast(`Ligne « ${entry.product} » supprimée de Journal_Ventes.`);
+    } catch (err) {
+      journalRef.current = previousJournal;
+      setJournal(previousJournal);
+      handleApiError(err);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
   const handleAlignJournalToCaisse = () => {
     setConfirmDialog({
       title: 'Aligner le journal des ventes sur la Caisse ?',
@@ -1011,7 +1055,17 @@ export default function App() {
             activeMarketTitle={activeMarketTitle}
             journal={journal}
             theme={theme}
+          />
+        )}
+
+        {activeTab === 'controle' && (
+          <ControleView
+            markets={markets}
+            activeMarketTitle={activeMarketTitle}
+            journal={journal}
             isSyncing={isSyncing}
+            isSheetConnected={!!sheetConfig}
+            onDeleteJournalEntry={handleDeleteJournalEntry}
             onAlignJournalToCaisse={handleAlignJournalToCaisse}
           />
         )}
@@ -1048,12 +1102,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Fixed Bottom Navigation Bar (3 Tabs, 60px height) */}
+      {/* Fixed Bottom Navigation Bar (4 Tabs, 60px height) */}
       <nav
         aria-label="Navigation principale"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe dark:border-slate-800 dark:bg-slate-900/95"
       >
-        <div className="mx-auto grid h-[60px] max-w-6xl grid-cols-3 items-center">
+        <div className="mx-auto grid h-[60px] max-w-6xl grid-cols-4 items-center">
           <button
             type="button"
             onClick={() => setActiveTab('caisse')}
@@ -1080,6 +1134,20 @@ export default function App() {
           >
             <BarChart3 className="h-5 w-5" aria-hidden="true" />
             <span>Rapports</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('controle')}
+            aria-current={activeTab === 'controle' ? 'page' : undefined}
+            className={`flex h-full flex-col items-center justify-center gap-0.5 text-xs font-semibold transition-colors ${
+              activeTab === 'controle'
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+            }`}
+          >
+            <ListChecks className="h-5 w-5" aria-hidden="true" />
+            <span>Contrôle</span>
           </button>
 
           <button
